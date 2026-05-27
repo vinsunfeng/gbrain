@@ -181,15 +181,19 @@ async function runTest(args: string[]): Promise<void> {
     } catch { /* loadConfig throws when no brain configured — first-time install path; the no-config branch above handles it. */ }
 
     if (tpArg === 'embedding') {
-      const dims = recipe?.touchpoints.embedding?.default_dims ?? 1536;
+      const dims = recipe?.id === 'ollama' && /^qwen3-embedding(?::|$)/i.test(modelId)
+        ? 1536
+        : recipe?.touchpoints.embedding?.default_dims ?? 1536;
       configureGateway({
         embedding_model: modelArg,
         embedding_dimensions: dims,
+        base_urls: providerBaseUrlsFromEnv(),
         env: { ...process.env },
       });
     } else {
       configureGateway({
         chat_model: modelArg,
+        base_urls: providerBaseUrlsFromEnv(),
         env: { ...process.env },
       });
     }
@@ -233,6 +237,19 @@ async function runTest(args: string[]): Promise<void> {
       process.exit(4);
     }
   }
+}
+
+function providerBaseUrlsFromEnv(): Record<string, string> {
+  const urls: Record<string, string> = {};
+  if (process.env.OLLAMA_BASE_URL) urls.ollama = process.env.OLLAMA_BASE_URL;
+  if (process.env.LLAMA_SERVER_BASE_URL) urls['llama-server'] = process.env.LLAMA_SERVER_BASE_URL;
+  if (process.env.LLAMA_SERVER_RERANKER_BASE_URL) {
+    urls['llama-server-reranker'] = process.env.LLAMA_SERVER_RERANKER_BASE_URL;
+  }
+  if (process.env.LMSTUDIO_BASE_URL) urls.lmstudio = process.env.LMSTUDIO_BASE_URL;
+  if (process.env.LITELLM_BASE_URL) urls.litellm = process.env.LITELLM_BASE_URL;
+  if (process.env.OPENROUTER_BASE_URL) urls.openrouter = process.env.OPENROUTER_BASE_URL;
+  return urls;
 }
 
 function runEnv(args: string[]): void {
