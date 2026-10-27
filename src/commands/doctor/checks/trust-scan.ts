@@ -27,14 +27,20 @@ async function runTrustScan(ctx: DoctorContext): Promise<Check[]> {
   const checks: Check[] = [];
   try {
     const state = await readTrustScanState(engine);
-    const details = { detector_version: state.detector_version, unscanned: state.unscanned, total_unscanned: state.total_unscanned, completed_at: state.completed_at };
+    const details = { detector_version: state.detector_version, unscanned: state.unscanned, total_unscanned: state.total_unscanned, completed_at: state.completed_at,
+      // U294: count snapshot mode from readTrustScanState — surfaced here so a
+      // READ COMMITTED fallback is distinguishable from RR counts in doctor output.
+      count_snapshot: state.count_snapshot };
+    const snapshotNote = state.count_snapshot === 'read_committed_fallback'
+      ? ' (count snapshot: READ COMMITTED fallback — REPEATABLE READ failed; per-chunk counts are exact, cross-chunk atomicity is weaker)'
+      : ' (count snapshot: REPEATABLE READ)';
     if (state.total_unscanned === 0) {
       checks.push({ name: 'trust_scan', status: 'ok', details,
-        message: 'Every agent-written or lower row has been scanned by the current write-gate detector; flagged rows carry their flag, and proactive surfaces withhold them when trust.agent_activation is suppress.' });
+        message: 'Every agent-written or lower row has been scanned by the current write-gate detector; flagged rows carry their flag, and proactive surfaces withhold them when trust.agent_activation is suppress.' + snapshotNote });
       return checks;
     }
     checks.push({ name: 'trust_scan', status: 'warn', details,
-      message: `${state.total_unscanned} agent-written or lower row(s) have not been scanned by the write-gate detector (v${state.detector_version}), `
+      message: `${state.total_unscanned} agent-written or lower row(s) have not been scanned by the write-gate detector (v${state.detector_version})${snapshotNote}, `
         + 'so instruction-like ones are not flagged yet. Tell the user about gbrain trust scan; they run it if they want it: it records receipts in resumable batches and changes no row, '
         + 'but flagged rows (their own older notes included, unless they claimed those sources first with gbrain trust claim-sources) read as flagged until confirmed, and stay out of proactive context under trust.agent_activation suppress.',
       fix: { argv: ['gbrain', 'trust', 'scan'], consent: [], actor: 'user', requires_exclusive: false, verify: doctorVerify('trust_scan'),
