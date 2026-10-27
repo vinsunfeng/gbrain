@@ -18,6 +18,7 @@
  *    interval as source-level coverage (15420 #3 consumer side).
  */
 import type { Operation, OperationContext, ParamDef } from './contract.ts';
+import { MIN_TRUST_PARAM } from '../eligibility/policy.ts';
 import { opError } from './contract.ts';
 import { assertExplicitSourceLive, federatedSearchScope, parseSourceIdParam } from './context.ts';
 import { readBeliefHistoryPage } from '../belief/history.ts';
@@ -107,6 +108,7 @@ export const beliefHistoryOperations: Operation[] = [
       slug: { type: 'string', description: 'Optional page-slug filter.' },
       subject_key: { type: 'string', description: 'Optional single subject key filter.' },
       subject_keys: { type: 'array', description: 'Optional subject-key list filter.' },
+      min_trust: MIN_TRUST_PARAM,
       after_id: AFTER_ID_PARAM, before_id: BEFORE_ID_PARAM,
       descending: { type: 'boolean', description: 'Reverse id order (bounded replays).' },
       recorded_after: { type: 'string', description: 'Recorded-time lower bound (exclusive), ISO 8601.' },

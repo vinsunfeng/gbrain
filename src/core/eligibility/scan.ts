@@ -189,7 +189,9 @@ export async function runTrustScan(engine: BrainEngine, opts: TrustScanOptions =
   return { detector_version: WRITE_GATE_DETECTOR_VERSION, tables, complete, ...(complete ? {} : { resume_command: 'gbrain trust scan' }) };
 }
 
-export interface TrustScanState { detector_version: number; unscanned: Record<ScanTable, number>; total_unscanned: number; completed_at: string | null }
+export interface TrustScanState { detector_version: number; unscanned: Record<ScanTable, number>; total_unscanned: number; completed_at: string | null;
+  /** U266/U294: count snapshot mode — 'repeatable_read' (RR atomic) or 'read_committed_fallback' (chunked, weaker cross-chunk atomicity; never silently claimed). */
+  count_snapshot: 'repeatable_read' | 'read_committed_fallback' }
 
 /**
  * Rows at or below the activation ceiling the current detector has not
@@ -199,6 +201,7 @@ export interface TrustScanState { detector_version: number; unscanned: Record<Sc
 export async function readTrustScanState(engine: Pick<BrainEngine, 'executeRaw' | 'transaction'>): Promise<TrustScanState> {
   const cursor = await currentCursor(engine);
   const unscanned = {} as Record<ScanTable, number>;
+  let fallback = false;
   for (const table of SCAN_TABLES) {
     const alias = { pages: 'pages', facts: 'facts', takes: 'takes', timeline_entries: 'timeline_entries' }[table];
     const live = table === 'pages' ? ' AND deleted_at IS NULL' : '';
@@ -227,13 +230,15 @@ export async function readTrustScanState(engine: Pick<BrainEngine, 'executeRaw' 
         if (batch.length < 5000) break;
         after = Number(batch[batch.length - 1].id);
       }
-    }).catch(() => {
+    }).catch((err: unknown) => {
       // A driver that cannot run SET TRANSACTION inside its transaction helper
       // (or a savepoint-wrapped body where the command is disallowed) falls
       // back to chunked reads at READ COMMITTED — same exact-per-snapshot
-      // count, weaker cross-chunk atomicity; surfaced so the doctor consumer
-      // can tell the two apart instead of silently claiming RR.
-      n = -1;
+      // count, weaker cross-chunk atomicity. U294: the fallback is EXPLICIT
+      // (count_snapshot) and the failure reason is printed once, never a
+      // silent weaker path; a real DB error is visible on stderr here.
+      console.error(`[trust_scan] REPEATABLE READ count failed, falling back to READ COMMITTED chunks: ${err instanceof Error ? err.message : String(err)}`);
+      n = -1; fallback = true; // per-table; OR'd across tables below
     });
     if (n === -1) {
       n = 0;
@@ -251,5 +256,6 @@ export async function readTrustScanState(engine: Pick<BrainEngine, 'executeRaw' 
   return {
     detector_version: WRITE_GATE_DETECTOR_VERSION, unscanned,
     total_unscanned: SCAN_TABLES.reduce((n, t) => n + unscanned[t], 0), completed_at: cursor.completed_at ?? null,
+    count_snapshot: fallback ? 'read_committed_fallback' : 'repeatable_read',
   };
 }
