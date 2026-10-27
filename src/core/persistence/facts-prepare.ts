@@ -92,7 +92,7 @@ async function predecessorPartRevision(engine: BrainEngine, row: WriteRequest, p
 
 export async function prepareManagedFactsMutation(engine: BrainEngine, row: WriteRequest, config: GBrainConfig): Promise<PreparedMutation> {
   const p = row.intent as ManagedFactIntent | null;
-  if (!p || !['managed_facts_entity', 'managed_facts_complete'].includes(p.kind) || row.operation !== 'extract_facts'
+  if (!p || !['managed_facts_entity', 'managed_facts_complete', 'managed_facts_continuation'].includes(p.kind) || row.operation !== 'extract_facts'
     || row.authority.slugPrefixes !== null || row.authority.restrictedNamespace || row.authority.delegated) {
     throw factsRefusal('permission_denied', 'Unsupported fact extraction intent or confined authority.', row,
       'Managed fact extraction runs only for an extract_facts intent under an unconfined writer, and this request is limited to slug prefixes, a restricted namespace or a delegation, or carries another intent.',
@@ -136,6 +136,17 @@ export async function prepareManagedFactsMutation(engine: BrainEngine, row: Writ
   };
   await validate(engine);
   const additionalPageKeys = p.origin ? [{ sourceId: row.source_id, slug: p.origin.slug }] : [];
+  // UDKB-237 F2 (restored for U265): a continuation row is a DB-only no-op
+  // commit — the attribution proof lives in the intent (validated at
+  // admission); there is no payload to publish, so the consumer's job is to
+  // conclude it. (Dropped in the 279->289 rebuild; the 292 preparer gate
+  // refused the local kind with permission_denied.)
+  if (p.kind === 'managed_facts_continuation') return { observedRevision: null, noop: true, additionalPageKeys: [], validate, apply: async tx => {
+    return { kind: 'managed_facts_continuation', status: 'completed',
+      continuation_of: ((p as any).continuationOf?.completionRequestId) ?? null,
+      attributed_job_binding: ((p as any).attributedJobBinding) ?? null,
+      fact_ids: [] };
+  } };
   if (p.kind === 'managed_facts_complete') return { observedRevision: null, noop: true, additionalPageKeys, validate, apply: async tx => {
     const children = p.children ?? [];
     const done = await tx.executeRaw<{ outcome: { inserted?: number; duplicate?: number; fact_ids?: number[]; withdrawn_skipped?: number; would_dedup_same_page?: number } }>(`SELECT outcome FROM persistence_requests WHERE id=ANY($1::uuid[]) AND source_incarnation=$2::uuid

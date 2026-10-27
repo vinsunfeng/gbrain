@@ -127,7 +127,7 @@ function phaseDBackfillTimeline(opts: OrchestratorOpts): OrchestratorPhaseResult
   if (opts.dryRun) return { name: 'backfill_timeline', status: 'skipped', detail: 'dry-run' };
   try {
     runGbrainSubprocess('gbrain extract timeline --source db' + childGlobalFlags(), { timeoutMs: 600_000 });
-    return { name: 'backfill_timeline', status: 'complete' };
+    return { name: 'backfill_timeline', status: 'complete' }; // UDKB-266 13537: raw child text stays OUT of public details (durable archive + safe summary live in in-process.ts)
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     return { name: 'backfill_timeline', status: 'failed', detail: msg };

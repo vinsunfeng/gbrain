@@ -41,6 +41,8 @@ export interface CoverageInterval {
   drift: DriftMark[];
   /** Purge requests whose derivation walk hit its bound in this interval: the interval is not certified (design 6.5). */
   truncated_walks: string[];
+  /** UDKB-279 (15420 #3): a scoped interval's baseline glob; null = source-level. */
+  scope: string | null;
 }
 
 interface CoverageRow { id: number; event_type: string; recorded_at: string; value: unknown; cause: unknown; incarnation: string }
@@ -59,6 +61,10 @@ export async function coverageIntervals(engine: BrainEngine, sourceId: string): 
     const current = intervals.at(-1);
     if (row.event_type === 'coverage.started') {
       intervals.push({ run: (obj(row.cause).run as string | undefined) ?? null, incarnation: row.incarnation, started_id: id, started_at: iso(row.recorded_at),
+        // UDKB-279 (15420 #3): a scoped interval is NOT source-level coverage;
+        // the baseline glob travels with the interval so machine readers and
+        // `beliefs status` show the bounded truth.
+        scope: (obj(row.cause).scope as string | undefined) ?? null,
         watermark: null, stopped_at: null, certified: false, links_certified: false, baseline: { pages_done: 0, pending: null, complete: false }, restores: [], drift: [], truncated_walks: [] });
       continue;
     }
@@ -108,7 +114,7 @@ export async function coverageIntervals(engine: BrainEngine, sourceId: string): 
 }
 
 export type CoverageAt =
-  | { ok: true; certified: boolean; uncertified_reason: 'unmanaged' | 'truncated_walk' | 'drift' | null; cut: string; interval: CoverageInterval }
+  | { ok: true; certified: boolean; uncertified_reason: 'unmanaged' | 'truncated_walk' | 'drift' | null; cut: string; interval: CoverageInterval; scope: string | null }
   | { ok: false; code: 'coverage_from'; from: string | null; message: string }
   | { ok: false; code: 'coverage_gap'; reason: 'not_covered' | 'restore'; from: string | null; until: string | null; message: string };
 
@@ -157,6 +163,9 @@ export async function coverageAt(engine: BrainEngine, sourceId: string, at: Date
   }
   const drifted = slug ? interval.drift.some(d => d.slug === slug && (d.from == null || t > Date.parse(d.from)) && t <= Date.parse(d.to)) : false;
   return { ok: true, certified: interval.certified && !drifted, cut, interval,
+    // UDKB-279 (15420 #3): a scoped interval answers OK only for its bounded
+    // subject set; carry the scope so callers cannot read it as source-wide.
+    scope: interval.scope ?? null,
     uncertified_reason: interval.truncated_walks.length ? 'truncated_walk' : !interval.certified ? 'unmanaged' : drifted ? 'drift' : null };
 }
 

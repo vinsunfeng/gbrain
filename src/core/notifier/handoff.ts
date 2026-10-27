@@ -14,11 +14,12 @@ export async function readMarkersForRun(engine: BrainEngine, sourceId: string): 
 }
 
 /** After a completed run: clears what it satisfied; queues one follow-up job when something is still due. Returns that job. */
-export async function settleRunMarkers(engine: BrainEngine, sourceId: string, read: WantedMarker[], run: { pulled: boolean; full: boolean }, opts: { queue?: boolean } = {}): Promise<{ job_id: number | null; markers: number } | null> {
+export async function settleRunMarkers(engine: BrainEngine, sourceId: string, read: WantedMarker[], run: { pulled: boolean; full: boolean; pullsUnavailable?: boolean }, opts: { queue?: boolean; suppressFollowUp?: boolean } = {}): Promise<{ job_id: number | null; markers: number } | null> {
   try {
     const remaining = await settleMarkers(engine, sourceId, read, run);
     if (!remaining.length) return null;
-    if (opts.queue === false || engine.kind === 'pglite') {
+    const newSinceRead = remaining.some(m => !read.some(r => r.source_id === m.source_id && r.intent === m.intent && r.generation === m.generation));
+    if (opts.queue === false || (opts.suppressFollowUp === true && !newSinceRead) || engine.kind === 'pglite') {
       (await import('./resident.ts')).nudgeResidentNotifier();
       return { job_id: null, markers: remaining.length };
     }

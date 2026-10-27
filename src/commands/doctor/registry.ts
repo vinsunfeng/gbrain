@@ -19,6 +19,7 @@
  * categorize every emitted name in src/core/doctor-categories.ts.
  */
 
+import { withStatementOrigin } from '../../core/postgres-engine/statement-origin.ts';
 import { resolverHealthEntry, retrievalReflexEntry, skillConformanceEntry } from './checks/skill-group.ts';
 import {
   bootstrapChecksEntry,
@@ -426,7 +427,11 @@ export function runDoctorRegistry(ctx: DoctorContext, entries: readonly DoctorEn
       }
       const scope: StatementDeadline = { startedAt: started, deadlineAt: budgetMs === null ? null : started + budgetMs, expired: false, memo, runDeadlineAt: ctx.deadline?.deadlineAt ?? null };
       ctx.entryDeadlineAt = scope.deadlineAt ?? undefined;
-      const run = withStatementDeadline(scope, () => entry.run(ctx))
+      // UDKB-266 (root 13539): attribute every bounded statement this check
+      // issues to the check itself (native ALS shape, admission-origin style)
+      // so doctor/status/sync-operator SQL becomes distinguishable in errors.
+      const run = withStatementOrigin(`doctor:${emitted[0] ?? entry.name}`, () =>
+        withStatementDeadline(scope, () => entry.run(ctx)))
         .catch((error: unknown): BudgetExpired => { if (error instanceof StatementDeadlineError || scope.expired) return BUDGET_EXPIRED; throw error; });
       const result = budgetMs === null ? await run : await raceBudget(run, budgetMs);
       ctx.entryDeadlineAt = undefined;

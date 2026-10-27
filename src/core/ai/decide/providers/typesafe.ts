@@ -101,6 +101,31 @@ export function parseTypeSafeResponse(value: unknown, questions: readonly Decide
  * Classify a non-OK HTTP response without keeping its body (provider errors
  * can echo evidence). 400 "unknown model" becomes pinned_model_unavailable.
  */
+/**
+ * UDKB-251 (restored for U265): whitelisted provider-authored error
+ * categories only; unknown bodies are never echoed.
+ */
+const KNOWN_HTTP_BODY_CATEGORIES = [
+  /must not exceed [0-9.]+ ?(KiB|MiB|KB|MB|tokens?)/i,
+  /context (window|length)/i,
+  /model .*not (found|available|support)/i,
+  /timeout|timed out/i,
+  /cancell?ed|aborted/i,
+  /out of memory|oom/i,
+  /invalid_request_error|internal server error/i,
+] as const;
+
+function sanitizedBodyHint(raw: string): string | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  const message = typeof parsed === 'object' && parsed !== null && typeof (parsed as { error?: unknown }).error === 'string'
+    ? (parsed as { error: string }).error
+    : null;
+  if (!message) return null;
+  const clean = message.replace(/[^\x20-\x7E]/g, '').slice(0, 120);
+  return KNOWN_HTTP_BODY_CATEGORIES.some((re) => re.test(clean)) ? clean : null;
+}
+
 export async function classifyTypeSafeHttpError(response: Response): Promise<DecideError> {
   const status = response.status;
   if (status === 401 || status === 403) return new DecideError('provider_error', `decide: provider auth failed (HTTP ${status})`, status);
@@ -109,6 +134,16 @@ export async function classifyTypeSafeHttpError(response: Response): Promise<Dec
     let unknownModel = false;
     try { unknownModel = /unknown model|model (is )?(not )?(available|unavailable|found)/i.test(await response.text()); } catch { /* status only */ }
     if (unknownModel) return new DecideError('pinned_model_unavailable', `decide: pinned model unavailable (HTTP ${status})`, status);
+  }
+  // UDKB-251 (restored for U265): 413/5xx bodies carry a SANITIZED hint into
+  // the error — but only whitelisted, provider-authored error CATEGORIES.
+  // Unknown bodies are never echoed (a provider could reflect request text
+  // back); whitelisted text is capped and stripped of non-printables, and
+  // never contains anything gbrain sent (the endpoint authors these strings).
+  if (status === 413 || status >= 500) {
+    let hint: string | null = null;
+    try { hint = sanitizedBodyHint(await response.text()); } catch { /* status only */ }
+    if (hint) return new DecideError(status === 413 ? 'payload_too_large' : 'provider_error', `decide: provider HTTP ${status}: ${hint}`, status);
   }
   return new DecideError(status === 429 ? 'rate_limited' : 'provider_error', `decide: provider HTTP ${status}`, status);
 }

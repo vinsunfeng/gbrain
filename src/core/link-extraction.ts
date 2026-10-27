@@ -23,8 +23,6 @@ import { isValidSourceId } from './source-id.ts';
 import { isDatedTimelineLine, parseInlineCitationTimelineEntries, TIMELINE_LINE_RE, TIMELINE_LINE_RE_CN } from './timeline-citations.ts';
 import { isMaterializedMarkerLine } from './timeline-marker.ts';
 import { slugifyPath, slugifySegment } from './sync.ts';
-import { exactSlugCandidates } from './exact-slug-candidates.ts';
-export { EXACT_SLUG_SHAPE_RE, exactSlugCandidates } from './exact-slug-candidates.ts';
 import { SLUG_WORD_CHARS, SLUG_VARIATION_SELECTORS_RE } from './cjk.ts';
 import { foldNonDecomposingLatin } from './latin-fold.ts';
 import { isIdentityEntity, sameEntityName } from './entities/resolve.ts';
@@ -34,6 +32,8 @@ import type { SchemaPackManifest } from './schema-pack/manifest-v1.ts';
 import { inferLinkTypeFromPack, frontmatterLinkTypeFromPack, ownsAttendanceInference } from './schema-pack/link-inference.ts';
 import { PageRegexBudget } from './schema-pack/redos-guard.ts';
 import { UNIT_VERB_RULES, typingUnitEnabled, unitOfRule, unitVerbVeto, type TypingUnit } from './link-typing-units.ts';
+import { exactSlugCandidates } from './exact-slug-candidates.ts';
+export { EXACT_SLUG_SHAPE_RE, exactSlugCandidates } from './exact-slug-candidates.ts';
 import { deriveTemporalEvidence, rowKey, type DerivedTransition } from './link-temporal-evidence.ts';
 import { buildRelationshipState, relationSemantics, type AssertionTense, type Stint } from './link-validity.ts';
 
@@ -1594,6 +1594,12 @@ export interface FrontmatterFieldMapping {
    * array; resolver tries each. E.g. investors → ['companies', 'funds', 'people'].
    */
   dirHint: string | string[];
+  // UDKB-231 semantic port of udkb95-exact/resolve (live 0.60.32+patch block):
+  // carried from the WINNING pack rule for this field — taken from the same
+  // rule that supplied the verb, never whichever rule listed the field first.
+  // exact=true → the entry resolves verbatim-only; resolve maps uri_prefix.
+  exact?: boolean;
+  resolve?: { uri_prefix: string; slug_prefix: string };
 }
 
 /**
@@ -1955,7 +1961,9 @@ export interface UnresolvedFrontmatterRef {
   field: string;
   /** The name that did not resolve. */
   name: string;
-  reason?: 'target_type_mismatch';
+  // UDKB-231 port of udkb175-ac2: grounded, distinguishable reasons.
+  // 'exact_mismatch' = a rule-level exact flag rejected a non-verbatim hit.
+  reason?: 'target_type_mismatch' | 'exact_mismatch';
 }
 
 export interface FrontmatterExtractResult {
@@ -2001,8 +2009,16 @@ export async function extractFrontmatterLinks(
           && (!mapping.pageType || mapping.pageType === pageType));
         const declared = FRONTMATTER_LINK_MAP.find(mapping => mapping.type === type
           && (!mapping.pageType || mapping.pageType === pageType));
+        // UDKB-231 semantic port (winning-rule carry, live parity): exact and
+        // resolve come from the SAME winning rule frontmatterLinkTypeFromPack
+        // matched — not from whichever rule merely lists the field first.
+        const winningFl = pack.frontmatter_links.find(fl =>
+          (fl.page_type === undefined || fl.page_type === pageType) && fl.fields.includes(field));
+        const winningResolve = winningFl && (winningFl as { resolve?: { uri_prefix: string; slug_prefix: string } }).resolve;
         packMappings.push({ fields: [field], type, direction: declared?.direction ?? 'outgoing',
-          dirHint: prefixes?.length ? prefixes : legacy?.dirHint ?? '' });
+          dirHint: prefixes?.length ? prefixes : legacy?.dirHint ?? '',
+          ...(winningFl && (winningFl as { exact?: boolean }).exact === true ? { exact: true } : {}),
+          ...(winningResolve ? { resolve: winningResolve } : {}) });
       }
     }
   }
@@ -2043,7 +2059,13 @@ export async function extractFrontmatterLinks(
         // unwrapping to the bare target before resolution. Bare titles pass
         // through unchanged; the original `name` is preserved for the
         // unresolved report and edge context.
-        const linkTarget = unwrapWikilink(name);
+        const linkTarget0 = unwrapWikilink(name);
+        // UDKB-231 port of udkb95-resolve-mapping: a rule declares resolve and
+        // the value starts with uri_prefix — rewrite to slug_prefix+rest; the
+        // mapped form is then required VERBATIM.
+        let linkTarget = mapping.resolve && linkTarget0.startsWith(mapping.resolve.uri_prefix)
+          ? mapping.resolve.slug_prefix + linkTarget0.slice(mapping.resolve.uri_prefix.length)
+          : linkTarget0;
         const canonicalAttendance = mapping.type === 'attended' && mapping.direction === 'incoming';
         let resolved = await (canonicalAttendance && resolver.resolveAttendance
           ? resolver.resolveAttendance(linkTarget, mapping.dirHint)
@@ -2063,6 +2085,18 @@ export async function extractFrontmatterLinks(
           const matches = (await resolver.resolveBasenameMatches(linkTarget))
             .filter((s) => s !== slug);
           if (matches.length === 1) resolved = matches[0];
+        }
+        // UDKB-231 port of udkb95-exact-resolution + 179-predicate: verbatim-only —
+        // declaring exact or resolve implies the resolver's slug must BE the
+        // written value's slug form (case-variant titles resolve
+        // case-insensitively to the same slug → normalized comparison).
+        if (resolved && (mapping.exact === true || mapping.resolve)) {
+          const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9一-鿿]+/g, '-').replace(/^-+|-+$/g, '');
+          if (norm(resolved) !== norm(linkTarget) && norm(resolved) !== norm(name)) {
+            if (mapping.type === 'attended') attendanceComplete = false;
+            unresolved.push({ field, name, reason: 'exact_mismatch' });
+            continue;
+          }
         }
         if (!resolved) {
           if (mapping.type === 'attended') attendanceComplete = false;

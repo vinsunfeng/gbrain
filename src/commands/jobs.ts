@@ -4,6 +4,7 @@
  */
 
 import type { BrainEngine } from '../core/engine.ts';
+import { makeEmbedPagesHandler } from './jobs-embed-pages.js';
 import { MinionQueue } from '../core/minions/queue.ts';
 import { MinionWorker } from '../core/minions/worker.ts';
 import { withFactsAbsorbHaltCooldown } from '../core/minions/llm-halt-cooldown.ts';
@@ -542,6 +543,7 @@ export async function registerBuiltinHandlers(
   registerBuiltinJob(worker, engine, 'loops_extract', makeLoopsExtractHandler(engine));
   registerBuiltinJob(worker, engine, 'enrich', makeEnrichHandler(engine));
   worker.register('lint-fix', makeLintFixHandler(engine));
+  worker.register('embed-pages', makeEmbedPagesHandler(engine));
   worker.register('integrity-auto', integrityAutoHandler);
   worker.register('sync-retry-failed', makeSyncRetryFailedHandler(engine));
   worker.register('import', makeImportHandler(engine));

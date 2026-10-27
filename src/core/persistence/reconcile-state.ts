@@ -29,7 +29,32 @@ import { publishesDatabaseOnly, readCanonicalAsImported } from './page-prepare.t
 import { isMirrorOnlyPage } from './mirror-read-only.ts';
 import { hardenedGitSync } from '../hardened-git.ts';
 
+function validatePriorConflictWitness(w: unknown): PriorConflictWitness {
+  const v = w as Record<string, unknown>;
+  const num = (x: unknown): number | null => (typeof x === 'number' && Number.isSafeInteger(x) ? x : (typeof x === 'string' && /^-?\d+$/.test(x) ? Number(x) : null));
+  const uuidOk = (x: unknown) => typeof x === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
+  const oauthClientIdOk = (x: unknown) => typeof x === 'string' && /^gbrain_cl_[0-9a-f]{64}$/.test(x);
+  const allowed = new Set(['rowId','requestUuid','principalId','principalKind','sourceId','sourceIncarnation','slug','pageId','operation','intentDigest','reasonDigest']);
+  if (!v || typeof v !== 'object' || Object.keys(v).some(k => !allowed.has(k)))
+    throw opError('invalid_params', 'The prior-conflict witness schema is invalid.',
+      'Pass the witness exactly as reported; unknown fields including ownRowId/exempt are refused.');
+  if (!uuidOk(v.rowId) || !uuidOk(v.requestUuid) || !oauthClientIdOk(v.principalId)
+    || v.principalKind !== 'oauth_client' || typeof v.sourceId !== 'string' || !uuidOk(v.sourceIncarnation)
+    || typeof v.slug !== 'string' || num(v.pageId) === null || (num(v.pageId) as number) <= 0 || v.operation !== 'put_page'
+    || typeof v.intentDigest !== 'string' || !/^[0-9a-f]{64}$/.test(v.intentDigest)
+    || typeof v.reasonDigest !== 'string' || !/^[0-9a-f]{64}$/.test(v.reasonDigest))
+    throw opError('invalid_params', 'The prior-conflict witness schema is invalid.',
+      'Pass the witness exactly as the engine reported the original conflict: internal row UUID, external request UUID, native OAuth client id, source identity, page id, operation, intent digest and removed-canonical reason digest.');
+  return v as unknown as PriorConflictWitness;
+}
+
+export interface PriorConflictWitness {
+  rowId: string; requestUuid: string; principalId: string; principalKind: 'oauth_client'; sourceId: string; sourceIncarnation: string; slug: string; pageId: number; operation: 'put_page'; intentDigest: string; reasonDigest: string;
+}
 export interface ReconcilePins {
+  /** #udkb237 origin admission: true only when this preview admitted an origin-less page. */
+  admitted_missing_origin?: boolean;
+  admitted_prior_witness?: string;
   brain_id: string; source_id: string; source_incarnation: string; slug: string; page_id: number;
   worktree_id: string; binding_digest: string; owner_epoch: string; revision: string;
   raw_file_hash: string; relative_path: string; policy_digest: string; withdrawals_digest: string; assessment_at: string;
@@ -92,8 +117,12 @@ export async function reconcilePolicyDigest(engine: BrainEngine, sourceId: strin
  */
 export const ABSENT_FILE_HASH = '0'.repeat(64);
 /** The read options a stored preview implies: its slug-path adoption, and whether it observed the file absent. */
-export function reconcileReadOptions(artifact: Pick<ReconcileArtifact, 'preimages' | 'preconditions'>): { adoptSlugPath: boolean; fileGone: boolean } {
-  return { adoptSlugPath: reconcilePreviewAdopts(artifact), fileGone: artifact.preconditions.raw_file_hash === ABSENT_FILE_HASH };
+export function reconcileReadOptions(artifact: Pick<ReconcileArtifact, 'preimages' | 'preconditions'>): { adoptSlugPath: boolean; fileGone: boolean; fileGoneAdopted?: boolean } {
+  const fileGone = artifact.preconditions.raw_file_hash === ABSENT_FILE_HASH;
+  const adoptSlugPath = reconcilePreviewAdopts(artifact);
+  // #udkb266: an origin-less page whose absence was pinned and adopted previews as slug_derived;
+  // its apply re-reads with the same explicit adoption so the recreate path stays open.
+  return { adoptSlugPath, fileGone, ...(fileGone && adoptSlugPath ? { fileGoneAdopted: true } : {}) };
 }
 /**
  * #6712 wave: where a missing canonical file's deletion stands in Git. `in_head`: still committed at HEAD (deleted only in
@@ -218,7 +247,9 @@ async function assertSoleFileClaim(engine: BrainEngine, target: FileClaimTarget)
  * slug, a never-filed derive-phase page) or a mirror-only page never adopts one.
  */
 export async function readReconcileState(engine: BrainEngine, sourceId: string, slug: string, assessmentAt = new Date().toISOString(),
-  opts: { adoptSlugPath?: boolean; fileGone?: boolean } = {}): Promise<ReconcileState> {
+  opts: { adoptSlugPath?: boolean; fileGone?: boolean; /** #udkb266: the fileGone leg adopted a slug_derived origin under the explicit --adopt-slug-path opt-in. */ fileGoneAdopted?: boolean; admitMissingOrigin?: boolean; exemptExactWitness?: PriorConflictWitness;
+    /** #udkb237 internal: the current maintenance request's own row.id — always supplied by the worker, never from caller/artifact. */
+    exemptOwnRowId?: string } = {}): Promise<ReconcileState> {
   const binding = await getWorktreeBinding(engine, sourceId);
   if (!binding?.local_path || binding.owner_host_id !== localHostId() || binding.state !== 'active') {
     throw new OperationError('owner_unavailable', 'Reconciliation requires the existing active owner on this host.', 'Run repair on the current owner; repair never claims or activates a source.');
@@ -236,12 +267,37 @@ export async function readReconcileState(engine: BrainEngine, sourceId: string, 
   const recorded = recordedPathFromFileUri(snapshot.page.source_uri, root);
   const mode = await scannerSlugRootMode(engine, sourceId, root);
   const recordedPath = recordedReconcilePath(root, snapshot.page, mode);
+    const admitRequested = opts?.admitMissingOrigin === true;
+  if (admitRequested && recordedPath !== null) throw opError('invalid_params', 'The page already has a recorded origin; admission applies only to origin-less pages.',
+    'Page ' + slug + " in '" + sourceId + "' already records a Markdown origin. Retry without admit_missing_origin.");
+  const admitShape = recordedPath === null && snapshot.page.source_path === null && snapshot.page.source_uri === null;
+  if (admitRequested && !admitShape) throw opError('invalid_params', 'The page does not have the origin-less shape required for admission.',
+    'Page ' + slug + " in '" + sourceId + "' is not an origin-less page. Admission does not apply.");
+  const w = opts?.exemptExactWitness !== undefined ? validatePriorConflictWitness(opts.exemptExactWitness) : undefined;
+  const ownExempt = typeof (opts as any)?.exemptOwnRowId === 'string' && /^[0-9a-f-]{36}$/.test((opts as any).exemptOwnRowId) ? (opts as any).exemptOwnRowId as string : null;
+  const witnessTargetOk = !w || (w.sourceId === sourceId && w.sourceIncarnation === snapshot.sourceIncarnation && w.slug === slug && w.pageId === snapshot.page.id);
+  const witnessOk = !w || (witnessTargetOk && (
+    (await engine.executeRaw("SELECT count(*)::int AS n FROM persistence_requests r JOIN pages p ON p.slug=r.slug AND p.source_id=r.source_id WHERE r.id=$1::uuid AND r.request_id=$2::uuid AND r.principal_id=$3 AND r.principal_kind=$4 AND r.source_id=$5 AND r.source_incarnation=$6 AND r.slug=$7 AND p.id=$8::int AND r.operation=$9 AND r.digest=$10 AND r.state='conflict' AND r.error_code='source_changed' AND r.error_message=$11 AND r.publication_started=false AND r.recovery IS NULL",
+      [w.rowId, w.requestUuid, w.principalId, w.principalKind, w.sourceId, w.sourceIncarnation, w.slug, w.pageId, w.operation, w.intentDigest, 'The canonical file was removed outside coordinated publication.']))[0].n === 1
+    && (await engine.executeRaw("SELECT count(*)::int AS n FROM persistence_effects WHERE request_id=$1::uuid", [w.rowId]))[0].n === 0));
+  const reasonDigestOk = !w || w.reasonDigest === (await import('node:crypto')).createHash('sha256').update('The canonical file was removed outside coordinated publication.').digest('hex');
+  const historyN = (admitRequested && admitShape)
+    ? (await engine.executeRaw("SELECT count(*)::int AS n FROM persistence_requests r WHERE r.slug=$1 AND r.source_id=$2 AND r.source_incarnation=$3 AND r.id NOT IN (COALESCE($4::uuid, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE($5::uuid, '00000000-0000-0000-0000-000000000000'::uuid)) AND (r.state NOT IN ('failed','cancelled') OR EXISTS (SELECT 1 FROM persistence_effects e WHERE e.request_id=r.id AND e.state='committed'))",
+        [slug, sourceId, snapshot.sourceIncarnation, w?.rowId ?? null, ownExempt]))[0].n
+    : -1;
+  if (admitRequested && admitShape && (historyN !== 0 || (w !== undefined && (!witnessTargetOk || !witnessOk || !reasonDigestOk)))) throw opError('source_changed',
+    w !== undefined && !witnessTargetOk ? 'Admission refused: the prior-conflict witness names a different page/source/incarnation.' : w !== undefined && (!witnessOk || !reasonDigestOk) ? 'Admission refused: the prior-conflict witness does not match the exact original record.' : 'Admission refused: the page has committed coordinated write history.',
+    'Page ' + slug + " in '" + sourceId + "' has blocking history. Retry without admit_missing_origin or supply the exact prior-conflict witness.");
+
+  const admitExplicit = admitRequested && admitShape && historyN === 0;
+  // 169-native adoption flow preserved alongside UDKB admission (#udkb237 witness):
   const marked = !recordedPath && isDatabaseOnlyPage({ ...snapshot.page,
     database_only_reason: await isUnboundSourcePage(engine, sourceId, slug) ? 'unbound_source' : null });
   const adoptable = !recordedPath && !marked && opts.adoptSlugPath === true && !snapshot.page.source_uri
     && !publishesDatabaseOnly(root, slug, snapshot) && !await isMirrorOnlyPage(engine, sourceId, slug);
   const derived = marked || adoptable ? slugDerivedOrigin(root, slug, mode) : null;
   const origin = derived ? 'slug_derived' : 'recorded';
+  const originAdmitted = admitExplicit === true;
   const path = recordedPath ?? derived?.path ?? null;
   if (!path || !isWriteTargetContained(path, root)) throw opError('source_changed', 'The page has no unambiguous confined recorded Markdown origin.',
     `Page ${slug} in '${sourceId}' records no Markdown file inside the source checkout, so there is nothing to reconcile it against; nothing changed. ${!recordedPath && !marked && !snapshot.page.source_uri && opts.adoptSlugPath !== true
@@ -255,7 +311,11 @@ export async function readReconcileState(engine: BrainEngine, sourceId: string, 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw opError('source_changed', 'The recorded canonical file is not an ordinary file; repair does not replace it.',
       `Nothing changed. Make the canonical file of ${slug} in '${sourceId}' a regular file (not a symlink, directory or hard link), then preview the page again.`);
-    if (!opts.fileGone || origin !== 'recorded') throw missingCanonicalFile(sourceId, slug, root, path);
+    // #udkb266: vanilla recreates only a RECORDED origin. The explicit fileGoneAdopted opt-in
+    // (repair file-drift --adopt-slug-path) lets an adopted slug_derived origin take the same
+    // absence-pinned recreate path; every other shape keeps the routed refusal.
+    const goneAdopted = origin === 'slug_derived' && (opts as { fileGoneAdopted?: boolean }).fileGoneAdopted === true;
+    if (!opts.fileGone || (origin !== 'recorded' && !goneAdopted)) throw missingCanonicalFile(sourceId, slug, root, path);
     // #6712 wave: `repair file-drift --prefer database` recreates the file from the page; the preview pins the observed absence.
     const canonicalPath = absentCanonicalPath(path);
     await assertSoleFileClaim(engine, { sourceId, slug, pageId: snapshot.page.id, root, mode, path, canonicalPath,
@@ -298,7 +358,8 @@ export async function readReconcileState(engine: BrainEngine, sourceId: string, 
     throw opError('invalid_params', 'Canonical file metadata cannot be parsed losslessly; repair its syntax before previewing.',
       `Nothing changed. Fix the frontmatter of the canonical file of ${slug} in '${sourceId}' (close the --- block, keep its slug), then preview the page again.`);
   }
-  const pins = await reconcilePins(engine, { brain_id: brain.brain_id, sourceId, binding, snapshot, slug, assessmentAt, root, path, canonicalPath, rawFileHash: sha256(raw) });
+  const pins: ReconcilePins = { ...(await reconcilePins(engine, { brain_id: brain.brain_id, sourceId, binding, snapshot, slug, assessmentAt, root, path, canonicalPath, rawFileHash: sha256(raw) })),
+    ...(originAdmitted === true ? { admitted_missing_origin: true, ...(opts.exemptExactWitness ? { admitted_prior_witness: JSON.stringify(opts.exemptExactWitness) } : {}) } : {}) };
   return { binding, root, path, importPath, raw, snapshot, storedPage, file: reconcileCanonical(parsed, parsed.tags), pins, origin, originSourcePath: derived?.sourcePath ?? null };
 }
 async function reconcilePins(engine: BrainEngine, input: { brain_id: string; sourceId: string; binding: WorktreeBinding; snapshot: PageSnapshot; slug: string; assessmentAt: string;

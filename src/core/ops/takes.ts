@@ -21,6 +21,8 @@ import {
   validatePageSlug,
 } from './context.ts';
 import { embedQueryWithPrefix } from '../search/query-prefix.ts';
+import { embedStaleTakes } from '../embed-takes.ts';
+import { runPhaseConsolidate } from '../cycle/phases/consolidate.ts';
 import { ALL_SOURCES } from '../source-id.ts';
 import { privatePagesFilterFragment } from '../search/private-visibility.ts';
 
@@ -634,6 +636,61 @@ const takes_rebuild: Operation = {
   },
 };
 
+
+// UDKB-231 semantic port of udkb180-takes-embed-op (G4, PM 10300): takes
+// embedding is caller-opt-in (embed-takes.ts) and nothing exposes it; this op
+// exposes the SAME native pass over MCP so the existing scheduler chain can
+// drive it without a second implementation. Idempotent (NULL rows only).
+const takes_embed_stale: Operation = {
+  name: 'takes_embed_stale',
+  outputRedaction: 'retrieval',
+  description: 'Embed stale takes (typed claims) into the vector index using the native embed-takes pass. Idempotent: only rows with NULL embeddings are processed. Returns counts.',
+  scope: 'write',
+  params: {
+    batch_size: { type: 'number', required: false, description: 'Rows per provider batch (default 100).' },
+    dry_run: { type: 'boolean', required: false, description: 'Count only, embed nothing.' },
+  },
+  handler: async (ctx, p) => {
+    const result = await embedStaleTakes(ctx.engine, {
+      batchSize: (p.batch_size as number | undefined) ?? 100,
+      dryRun: (p.dry_run as boolean | undefined) ?? false,
+    });
+    return {
+      total_stale: result.total_stale,
+      embedded: result.embedded,
+      would_embed: result.would_embed,
+      failures: result.failures,
+      dry_run: result.dryRun,
+    };
+  },
+  cliHints: { name: 'takes-embed-stale' },
+};
+
+// UDKB-185 V3 (PM 10307) / UDKB-236 r10 (2026-10-08): re-applied on the
+// 0.60.102 tree — the r9 rebuild dropped this op registration (RETAIN
+// checklist miss). The filter half of UDKB-185 was UPSTREAMED into
+// 0.60.102 (ConsolidatePhaseOpts.sourceId + scan SQL $1 source filter +
+// cycle.ts sourceId passing all native now), so ONLY the op wrapper is
+// re-added: same native runPhaseConsolidate, same thresholds, same SQL.
+const facts_consolidate: Operation = {
+  name: 'facts_consolidate',
+  description: 'Run the native facts->takes consolidation pass (bounded). Idempotent: consolidated facts are marked and never re-processed; repeat calls only see new buckets. Returns bucket/take counts.',
+  scope: 'write',
+  outputRedaction: 'no_stored_text',
+  params: {
+    source_id: { type: 'string', required: false, description: 'Restrict the bucket scan to one source (undefined = brain-wide, historical behaviour).' },
+    dry_run: { type: 'boolean', required: false, description: 'Count buckets only, write nothing.' },
+  },
+  handler: async (ctx, p) => {
+    const result = await runPhaseConsolidate(ctx.engine, {
+      sourceId: (p.source_id as string | undefined) || undefined,
+      dryRun: (p.dry_run as boolean | undefined) ?? false,
+    });
+    return result;
+  },
+  cliHints: { name: 'facts-consolidate' },
+};
+
 // Ops in EXACTLY the canonical `operations` array order: the v0.28 trio
 // (takes_list, takes_search, think), the v0.30 calibration aggregates, then
 // the gap-closure write verbs.
@@ -641,4 +698,6 @@ export const takesOperations: Operation[] = [
   takes_list, takes_search, think,
   takes_scorecard, takes_calibration,
   takes_add, takes_update, takes_resolve, takes_supersede, takes_remove, takes_rebuild,
+  takes_embed_stale,
+  facts_consolidate,
 ];

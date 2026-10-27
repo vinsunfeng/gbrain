@@ -88,8 +88,8 @@ export interface ReconcileCliArgs {
 export function parseReconcileArgs(args: string[]): ReconcileCliArgs {
   const flags = new Map<string, string | true>();
   const positional: string[] = [];
-  const boolean = new Set(['--preview', '--audit', '--backups', '--json', '--auto-additive', '--accept-suggested', '--classify', '--adopt-slug-path', '--conflicts']);
-  const values = new Set(['--brain', '--out', '--from', '--decisions', '--apply', '--request-id', '--limit', '--after', '--remove-backup', '--window']);
+  const boolean = new Set(['--preview', '--audit', '--backups', '--json', '--auto-additive', '--accept-suggested', '--classify', '--adopt-slug-path', '--admit-missing-origin', '--conflicts']);
+  const values = new Set(['--brain', '--out', '--from', '--decisions', '--apply', '--request-id', '--limit', '--after', '--remove-backup', '--admit-prior-witness', '--window']);
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (!token.startsWith('-')) { positional.push(token); continue; }
@@ -166,6 +166,11 @@ export function parseReconcileArgs(args: string[]): ReconcileCliArgs {
     'Pass --brain host for the local brain, or the ID of a mounted brain; the command in fix lists mounted brain IDs.',
     { fix: readFix('Lists the mounted brains and their IDs.', { argv: ['gbrain', 'mounts', 'list', '--json'] }) });
   const params: Record<string, unknown> = { source_id: source, ...(slug ? { slug } : {}) };
+  const admitPriorWitnessRaw = flags.get('--admit-prior-witness');
+  if (admitPriorWitnessRaw !== undefined && typeof admitPriorWitnessRaw !== 'string') throw opError('invalid_params', '--admit-prior-witness must be a JSON object.',
+    'Pass the witness as a JSON literal: {"row_id":"...","principal_id":"...","source_incarnation":"...","page_id":N}.');
+  if (admitPriorWitnessRaw !== undefined) { try { (params as any).admit_prior_witness = JSON.parse(admitPriorWitnessRaw); } catch { throw opError('invalid_params', '--admit-prior-witness must be valid JSON.', 'Pass the witness exactly as reported.'); } }
+  if (flags.has('--admit-missing-origin')) params.admit_missing_origin = true;
   if (backups) {
     params.action = flags.has('--backups') ? 'list' : 'remove';
     if (flags.has('--remove-backup')) params.backup_reference = flags.get('--remove-backup');

@@ -15,6 +15,7 @@
 import { parsePricingOverrides } from '../../budget/budget-tracker.ts';
 import type { PricingOverrides } from '../../budget/reservation-cost.ts';
 import { recommendedSlots } from './reference-calibrations.ts';
+import { getRecipe } from '../recipes/index.ts';
 import { SLOT_SPECS } from './slots.ts';
 import { DECIDE_SLOTS, EVIDENCE_CLASSES, type DecideMode, type DecideSlot, type EvidenceClass } from './types.ts';
 
@@ -53,6 +54,17 @@ const calibrationRef: Validator = (v) => /^(local:\d+|ref:[a-z0-9._:-]+)$/i.test
  * (`unpriced_model`) until `gbrain pricing set` registers its price.
  */
 export function isValidProvider(v: string): boolean {
+  if (/^sys:[a-z0-9-]+:.+$/i.test(v)) {
+    // UDKB-251 sys: lane — self-hosted SystemOne endpoints only. The recipe
+    // must DECLARE a typesafe-systemone decide touchpoint (capability
+    // whitelist) and must not be the hosted 'typesafe' recipe (that lane is
+    // its own, key-gated and Jev-calibrated; aliasing it here would let a
+    // local endpoint answer under Jev's identity).
+    const id = v.slice(4, v.indexOf(':', 4));
+    if (id === 'typesafe') return false;
+    const tp = getRecipe(id)?.touchpoints.decide;
+    return tp?.wire_format === 'typesafe-systemone';
+  }
   return v === 'none' || /^typesafe:[a-z0-9][a-z0-9._@/-]*$/i.test(v) || /^llm:[a-z0-9-]+:.+$/i.test(v);
 }
 
@@ -193,7 +205,18 @@ export function readDecideConfig(snapshot: Record<string, string | undefined> | 
   const globalProvider = get('decide.provider');
   const providerValue = globalProvider && isValidProvider(globalProvider) ? globalProvider : 'none';
   const evalModes = parseEvalSlots(evalSlots);
-  const keyDefaultsApply = opts.typesafeKey === true && !evalOverrideEnabled && !evalSlots && globalProvider !== 'none' && get('decide.egress.private') !== 'deny';
+  // UDKB-251 (paid #12284/#12286 fix): key-aware Jev defaults keep the
+  // original opt-in surface (provider unset — the documented quickstart —
+  // or any provider that is not an explicit opt-out) and ONLY lose the
+  // sys:/llm: globals, which previously turned the recommended slots on
+  // under the hosted Jev identity from the mere presence of
+  // TYPESAFE_API_KEY (implicit opt-in to remote egress). Uses the RAW
+  // globalProvider: providerValue/providerKind normalization would swallow
+  // the unset-vs-explicit-'none' difference (explicit none = full opt-out).
+  const keyDefaultsApply = opts.typesafeKey === true && !evalOverrideEnabled && !evalSlots
+    && globalProvider !== 'none'
+    && !(globalProvider?.startsWith('sys:') || globalProvider?.startsWith('llm:'))
+    && get('decide.egress.private') !== 'deny';
   const slots = Object.fromEntries(DECIDE_SLOTS.map((slot) => {
     const k = (name: string) => get(`decide.slots.${slot}.${name}`);
     const minActionPrecision = num(k('min_action_precision'), 0.9, SLOT_KEY_VALIDATORS.min_action_precision!);
@@ -267,9 +290,13 @@ export function allSlotsOff(cfg: DecideConfig): boolean {
   return DECIDE_SLOTS.every((slot) => cfg.slots[slot].mode === 'off');
 }
 
-export function providerKind(provider: string): 'typesafe' | 'llm' | 'none' {
+export function providerKind(provider: string): 'typesafe' | 'llm' | 'systemone' | 'none' {
   if (provider.startsWith('typesafe:')) return 'typesafe';
   if (provider.startsWith('llm:')) return 'llm';
+  // UDKB-251: sys: providers run the SAME SystemOne wire as typesafe (the
+  // lane is resolved per-recipe inside runTypesafe); key-aware defaults never
+  // fire for it — only an explicit decide.provider + decide.slots.<slot> on.
+  if (provider.startsWith('sys:')) return 'systemone';
   return 'none';
 }
 

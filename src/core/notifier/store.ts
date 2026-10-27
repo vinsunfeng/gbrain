@@ -161,10 +161,10 @@ export async function clearMarker(engine: Exec, sourceId: string, intent: Marker
  *  - freshness clears when last_commit equals its wanted_head (or the marker named no head);
  *  - pull clears when the run pulled (`pulled`), full when the run was a full walk (`full`).
  */
-export async function settleMarkers(engine: Exec, sourceId: string, read: WantedMarker[], run: { pulled: boolean; full: boolean }): Promise<WantedMarker[]> {
+export async function settleMarkers(engine: Exec, sourceId: string, read: WantedMarker[], run: { pulled: boolean; full: boolean; pullsUnavailable?: boolean }): Promise<WantedMarker[]> {
   for (const m of read) {
     if (m.source_id !== sourceId) continue;
-    if (m.intent === 'pull' && !run.pulled) continue;
+    if (m.intent === 'pull' && !run.pulled && !(run.pullsUnavailable === true && m.wanted_head == null)) continue;
     if (m.intent === 'full' && !run.full) continue;
     if (m.intent === 'freshness') {
       await engine.executeRaw(

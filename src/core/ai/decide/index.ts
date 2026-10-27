@@ -24,7 +24,7 @@ import { getRecipe } from '../recipes/index.ts';
 import { typesafeApiKey } from '../recipes/typesafe.ts';
 import { providerKind, readDecideConfig, type DecideConfig } from './config.ts';
 import { checkEgress } from './egress.ts';
-import { estimateContextTokens, orderQuestions, parseRetryAfterMs, planBatches, RateLimitedError, runBatches } from './pack.ts';
+import { estimateContextTokens, orderQuestions, parseRetryAfterMs, planBatches, RateLimitedError, runBatches, TOTAL_INPUT_BUDGET } from './pack.ts';
 import {
   buildLlmPrompt, llmCapability, llmChatModel, llmModelIdentity, LLM_ANSWER_SCHEMA, LLM_SYSTEM_PROMPT, parseLlmReply,
 } from './providers/llm-structured.ts';
@@ -106,9 +106,9 @@ export async function runDecide(req: DecideRequest, ctx: DecideContext): Promise
   if (now() >= deadlineAt) throw new DecideError('late', 'decide: no time left in the budget');
   const ordered = orderQuestions(allowed);
   const state = stateText(req.state);
-  const result = kind === 'typesafe'
-    ? await runTypesafe(req, ctx, cfg, { provider, lane, deadlineAt, ordered, state, now })
-    : await runLlm(req, cfg, { provider, lane, deadlineAt, ordered, state, now });
+  const result = kind === 'llm'
+    ? await runLlm(req, cfg, { provider, lane, deadlineAt, ordered, state, now })
+    : await runTypesafe(req, ctx, cfg, { provider, lane, deadlineAt, ordered, state, now });
   result.refused = verdict.refused;
   result.latency_ms = now() - started;
   return withFallback(result);
@@ -132,10 +132,16 @@ function deadlineSignal(deadlineAt: number, now: () => number, caller?: AbortSig
   return { signal: ctrl.signal, done: () => { clearTimeout(t); caller?.removeEventListener('abort', onAbort); } };
 }
 
-/** Attach the settled batches' answers to a failed decision (#6519); a policy error passes through bare. */
-function withPartial(err: unknown, answers: Record<string, DecideAnswer>, models: Set<string>): unknown {
+/** Attach the settled batches' answers to a failed decision (#6519); a policy error passes through bare.
+ * UDKB-260 test seam: exported for the candidate-tree four-state fixture (behavior unchanged). */
+export function withPartial(err: unknown, answers: Record<string, DecideAnswer>, models: Set<string>, opts?: { inputTokens?: number }): unknown {
+  // UDKB-251 audit semantics merged into the native #6519 interface: the
+  // attach carries input_tokens, and ONLY the sys lane attaches — the hosted
+  // and llm lanes keep the stock all-or-nothing contract (call sites gate);
+  // mixed_model / unpriced_model and every native reason ride the same
+  // audit-only channel, never 'kept'.
   if (err instanceof DecideError && Object.keys(answers).length > 0) {
-    err.partial = { answers: { ...answers }, model_resolved: models.size === 1 ? [...models][0]! : null };
+    err.partial = { answers: { ...answers }, model_resolved: models.size === 1 ? [...models][0]! : null, input_tokens: opts?.inputTokens ?? 0 };
   }
   return err;
 }
@@ -147,18 +153,44 @@ function asDecideError(err: unknown, signal: AbortSignal, caller?: AbortSignal):
 }
 
 async function runTypesafe(req: DecideRequest, ctx: DecideContext, cfg: DecideConfig, a: RunArgs): Promise<DecideResult> {
-  const recipe = getRecipe('typesafe');
+  // UDKB-251: sys:<recipe-id>:<model> rides this SAME SystemOne lane with its
+  // own recipe (registry-validated: decide.wire_format==='typesafe-systemone',
+  // id!=='typesafe' — see decide/config.ts isValidProvider). The hosted
+  // typesafe path below is unchanged: same recipe, same key gate, same
+  // receipts (calibrated semantics stay the hosted lane's alone).
+  const sysLane = a.provider.startsWith('sys:');
+  const recipe = sysLane
+    ? getRecipe(a.provider.slice(4, a.provider.indexOf(':', 4)))
+    : getRecipe('typesafe');
   const tp = recipe?.touchpoints.decide;
   if (!recipe || !tp) throw new DecideError('provider_error', 'decide: TypeSafe recipe missing');
   const gw = requireConfig();
-  if (!typesafeApiKey(gw.env)) throw new DecideError('no_key', 'decide: TYPESAFE_API_KEY is not set');
-  const modelId = a.provider.replace(/^typesafe:/, '');
+  if (!sysLane && !typesafeApiKey(gw.env)) throw new DecideError('no_key', 'decide: TYPESAFE_API_KEY is not set');
+  const modelId = sysLane
+    ? a.provider.slice(a.provider.indexOf(':', 4) + 1)
+    : a.provider.replace(/^typesafe:/, '');
   const url = `${applyOpenAICompatConfig(recipe, gw).baseURL.replace(/\/$/, '')}${tp.path}`;
   const headers = { ...authToHeaders(applyResolveAuth(recipe, gw, 'reranker')), 'Content-Type': 'application/json' };
 
   const stateTokens = estimateContextTokens(a.state);
-  const plan = planBatches(stateTokens, a.ordered.map((q) => estimateContextTokens(toWireQuestion(q))));
-  const bodies = plan.map((b) => JSON.stringify(buildTypeSafeRequest(modelId, a.state, b.indices.map((i) => a.ordered[i]!))));
+  const questionTokens = a.ordered.map((q) => estimateContextTokens(toWireQuestion(q)));
+  // UDKB-251 (root/paid fix): Ollama's SystemOne endpoint caps the FINAL
+  // SERIALIZED state+questions text at 64 KiB (UTF-8 + per-question schema —
+  // routes.go:912), and scoring time grows with that size. Token budgets are
+  // NOT byte budgets (CJK ~3 bytes/token), so the sys lane plans iteratively:
+  // start at 8k tokens, halve until every serialized body fits 24 KiB
+  // (r2c retest: 48 KiB scored 18-25s and hit the deadline as `timeout`),
+  // fail closed if nothing fits. Hosted/default lanes keep the stock TOTAL_INPUT_BUDGET plan.
+  const SYS_LANE_MAX_BYTES = 24 * 1024;  // r2c measured 48 KiB batches score in 18-25s > the post-wait deadline; 24 KiB ≈ 4-5s (probe r3)
+  let budgetTokens = sysLane ? 8_000 : TOTAL_INPUT_BUDGET;
+  let plan = planBatches(stateTokens, questionTokens, budgetTokens);
+  let bodies = plan.map((b) => JSON.stringify(buildTypeSafeRequest(modelId, a.state, b.indices.map((i) => a.ordered[i]!))));
+  for (let guard = 0; sysLane && bodies.some((body) => Buffer.byteLength(body, 'utf-8') > SYS_LANE_MAX_BYTES); guard++) {
+    if (guard >= 4 || budgetTokens < 1_000) throw new DecideError('payload_too_large', 'decide: sys-lane batch cannot fit the endpoint byte cap');
+    budgetTokens = Math.floor(budgetTokens / 2);
+    plan = planBatches(stateTokens, questionTokens, budgetTokens);
+    bodies = plan.map((b) => JSON.stringify(buildTypeSafeRequest(modelId, a.state, b.indices.map((i) => a.ordered[i]!))));
+  }
   if (bodies.some((body) => Buffer.byteLength(body, 'utf8') > tp.max_payload_bytes)) {
     throw new DecideError('payload_too_large', 'decide: request exceeds the payload byte cap');
   }
@@ -230,19 +262,32 @@ async function runTypesafe(req: DecideRequest, ctx: DecideContext, cfg: DecideCo
         if (err instanceof RateLimitedError) throw err;
         throw asDecideError(err, signal, req.signal);
       }
-    }, { concurrency: a.lane === 'hot' ? cfg.maxConcurrency : cfg.backgroundConcurrency, deadlineAt: a.deadlineAt, signal, lane: a.lane, now: a.now });
+    }, {
+      // UDKB-251 (paid #12319 iii): a sys: endpoint is a single-queue scorer
+      // (Ollama -np 1 serializes); firing cfg.maxConcurrency parallel batches
+      // just queues them server-side and burns the shared deadline. One at a
+      // time matches the wire reality — throughput comes from np (server) and
+      // smaller batches, not from client-side parallelism.
+      concurrency: sysLane ? 1 : (a.lane === 'hot' ? cfg.maxConcurrency : cfg.backgroundConcurrency),
+      deadlineAt: a.deadlineAt, signal, lane: a.lane, now: a.now,
+    });
   } catch (err) {
-    throw withPartial(asDecideError(err, signal, req.signal), answers, models);
+    throw sysLane ? withPartial(asDecideError(err, signal, req.signal), answers, models, { inputTokens }) : asDecideError(err, signal, req.signal);
   } finally {
     done();
     recordOnTracker(tracker, { modelId: a.provider, reservation, inputTokens, outputTokens: 0, kind: budgetKind, label: 'gateway.decide' });
   }
-  if (models.size > 1) throw withPartial(new DecideError('mixed_model', `decide: batches answered by ${models.size} different models`), answers, models);
+  if (models.size > 1) throw sysLane ? withPartial(new DecideError('mixed_model', `decide: batches answered by ${models.size} different models`), answers, models, { inputTokens }) : new DecideError('mixed_model', `decide: batches answered by ${models.size} different models`);
   const modelResolved = [...models][0] ?? modelId;
   return {
     decision_id: randomUUID(), provider: a.provider, model_alias: modelId, model_resolved: modelResolved, answers, refused: {},
     usage: { input_tokens: inputTokens, output_tokens: outputTokens }, cost_usd: priced(inputTokens), latency_ms: 0,
     batches: plan.length, lane: a.lane,
+    // R1 (paid #12278): a sys: provider has no adopted calibration row and
+    // borrows none — its noul values are the model's stated probabilities, so
+    // the receipt says so. The hosted typesafe lane keeps its calibrated
+    // semantics and sets nothing here.
+    ...(sysLane ? { uncalibrated: true } : {}),
   };
 }
 
@@ -277,11 +322,11 @@ async function runLlm(req: DecideRequest, cfg: DecideConfig, a: RunArgs): Promis
       Object.assign(answers, parseLlmReply(reply.text, questions));
     }, { concurrency: a.lane === 'hot' ? cfg.maxConcurrency : cfg.backgroundConcurrency, deadlineAt: a.deadlineAt, signal, lane: a.lane, now: a.now });
   } catch (err) {
-    throw withPartial(asDecideError(err, signal, req.signal), answers, models);
+    throw asDecideError(err, signal, req.signal);
   } finally {
     done();
   }
-  if (models.size > 1) throw withPartial(new DecideError('mixed_model', 'decide: batches answered by different models'), answers, models);
+  if (models.size > 1) throw new DecideError('mixed_model', 'decide: batches answered by different models');
   return {
     decision_id: randomUUID(), provider: a.provider, model_alias: model, model_resolved: [...models][0] ?? model, answers, refused: {},
     usage: { input_tokens: inputTokens, output_tokens: outputTokens }, cost_usd: 0, latency_ms: 0, batches: plan.length, lane: a.lane,

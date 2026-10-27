@@ -102,10 +102,18 @@ export async function runBeliefs(engine: BrainEngine, args: string[]): Promise<v
     });
     if (sub === 'enable') {
       const sourceId = await target();
-      const run = await enableBeliefLedger(engine, sourceId);
+      // UDKB-279: `--only <slug-glob>` scopes the baseline walk (named
+      // bounded origin); coverage semantics unchanged, scope recorded in
+      // the coverage events' cause.
+      const onlyAt = args.indexOf('--only');
+      const onlyValue = onlyAt >= 0 ? args[onlyAt + 1] : args.find(a => a.startsWith('--only='))?.slice('--only='.length);
+      if ((onlyAt >= 0 || onlyValue !== undefined) && (!onlyValue || onlyValue.startsWith('-'))) {
+        throw opError('invalid_params', '--only needs a slug glob.', 'Example: --only sop-case-evidence-*');
+      }
+      const run = await enableBeliefLedger(engine, sourceId, onlyValue ? { slugGlob: onlyValue } : undefined);
       const outcome = !run.complete ? 'stopped before the baseline finished (a disable ran meanwhile); nothing is certified'
         : run.certified ? 'certified (managed source)' : 'uncertified (unmanaged source: recorded, never certified)';
-      await report(args, { source_id: sourceId, ...run }, `Belief ledger ${run.resumed ? 'resumed' : 'enabled'} on ${sourceId}: ${run.pages} page(s) baselined; ${outcome}.`
+      await report(args, { source_id: sourceId, ...(onlyValue ? { scope: onlyValue } : {}), ...run }, `Belief ledger ${run.resumed ? 'resumed' : 'enabled'} on ${sourceId}${onlyValue ? ` (scope ${onlyValue})` : ''}: ${run.pages} page(s) baselined; ${outcome}.`
         + `${run.unkeyable.length ? ` ${run.unkeyable.length} slug(s) no page key can name were not baselined: ${run.unkeyable.slice(0, 5).join(', ')}.` : ''}`);
       return;
     }

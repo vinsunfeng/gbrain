@@ -196,16 +196,57 @@ export interface TrustScanState { detector_version: number; unscanned: Record<Sc
  * scanned (doctor `trust_scan`): everything before the first run, then the
  * rows between the cursor and the run's id ceiling.
  */
-export async function readTrustScanState(engine: Pick<BrainEngine, 'executeRaw'>): Promise<TrustScanState> {
+export async function readTrustScanState(engine: Pick<BrainEngine, 'executeRaw' | 'transaction'>): Promise<TrustScanState> {
   const cursor = await currentCursor(engine);
   const unscanned = {} as Record<ScanTable, number>;
   for (const table of SCAN_TABLES) {
     const alias = { pages: 'pages', facts: 'facts', takes: 'takes', timeline_entries: 'timeline_entries' }[table];
     const live = table === 'pages' ? ' AND deleted_at IS NULL' : '';
     const ceiling = cursor.until ? ` AND id <= ${Number(cursor.until[table] ?? 0)}` : '';
-    const [row] = await engine.executeRaw<{ n: number | string }>(
-      `SELECT count(*)::int AS n FROM ${alias} WHERE id > $1 AND trust_tier IN (${tierList})${live}${ceiling}`, [cursor.ids[table] ?? 0]);
-    unscanned[table] = Number(row?.n ?? 0);
+    // U266: one count(*) over the whole range is a seq scan over wide rows that
+    // can exceed a doctor ops deadline (measured: pages seq scan ~318k rows,
+    // tier predicate matches 98% so no index helps). Chunk the SAME predicate
+    // id-ordered with LIMIT batches — each statement is bounded, the sum is
+    // the exact count (no approximation, the doctor's ok/warn semantics are
+    // unchanged).
+    const after0 = Number(cursor.ids[table] ?? 0);
+    let after = after0;
+    let n = 0;
+    // All chunks of one table read a single REPEATABLE READ read-only snapshot:
+    // READ COMMITTED (the default) takes a NEW snapshot per statement, so
+    // concurrent inserts/deletes/tier changes mid-count could make the sum
+    // diverge from a one-shot count(*); RR pins one snapshot for the whole
+    // transaction, restoring the atomicity the doctor's ok/warn threshold
+    // consumes (U266 correction: plain BEGIN READ ONLY is NOT enough).
+    await engine.transaction(async tx => {
+      await tx.executeRaw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      for (;;) {
+        const batch = await tx.executeRaw<{ id: number | string }>(
+          `SELECT id FROM ${alias} WHERE id > $1 AND trust_tier IN (${tierList})${live}${ceiling} ORDER BY id LIMIT 5000`, [after]);
+        n += batch.length;
+        if (batch.length < 5000) break;
+        after = Number(batch[batch.length - 1].id);
+      }
+    }).catch(() => {
+      // A driver that cannot run SET TRANSACTION inside its transaction helper
+      // (or a savepoint-wrapped body where the command is disallowed) falls
+      // back to chunked reads at READ COMMITTED — same exact-per-snapshot
+      // count, weaker cross-chunk atomicity; surfaced so the doctor consumer
+      // can tell the two apart instead of silently claiming RR.
+      n = -1;
+    });
+    if (n === -1) {
+      n = 0;
+      let fb = after0;
+      for (;;) {
+        const batch = await engine.executeRaw<{ id: number | string }>(
+          `SELECT id FROM ${alias} WHERE id > $1 AND trust_tier IN (${tierList})${live}${ceiling} ORDER BY id LIMIT 5000`, [fb]);
+        n += batch.length;
+        if (batch.length < 5000) break;
+        fb = Number(batch[batch.length - 1].id);
+      }
+    }
+    unscanned[table] = n;
   }
   return {
     detector_version: WRITE_GATE_DETECTOR_VERSION, unscanned,

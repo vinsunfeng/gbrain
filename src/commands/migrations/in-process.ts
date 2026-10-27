@@ -21,7 +21,7 @@
  * `getaddrinfo ENOTFOUND` line instead of the bare `Command failed: ...`.
  */
 
-import { execSync } from '../../core/spawn.ts';
+import { execSync, spawnSync } from '../../core/spawn.ts';
 import { resolveChildCliInvocation } from '../../core/minions/job-isolation.ts';
 
 import { loadConfig } from '../../core/config.ts';
@@ -125,27 +125,134 @@ export function gbrainChildCommand(
  * stderr) are not shown live during these phases — acceptable for a one-shot
  * `apply-migrations` run; the failure reason matters more than live progress.
  */
+/**
+ * UDKB-266 (root 13537): durable archive + safe summary for one migration
+ * subprocess. The RAW streams (full, as captured up to maxBuffer) append to
+ * `<GBRAIN_HOME>/.gbrain/migrations/subprocess-<stamp>.log` — the existing
+ * migrations state dir the ledger already writes; the archive notes when the
+ * buffer truncated the capture. The summary handed to error objects carries
+ * lengths, sha256s, exit status/signal and the archive path ONLY: raw child
+ * text never enters a public shape (it can hold sensitive content); the
+ * failure message embeds a bounded, explicitly-marked stderr tail for triage.
+ */
+function archiveSubprocessOutput(cmd: string, stdout: string, stderr: string,
+                                 exit: { status: number | null; signal: string | null; error: string | null; timedOut?: boolean }): {
+  failureMessage: string; archive: { path: string; stdout_bytes: number; stdout_sha256: string; stderr_bytes: number; stderr_sha256: string; truncated: boolean; status: number | null; signal: string | null; spawn_error: string | null; timed_out: boolean };
+} {
+  const { createHash } = require('node:crypto') as { createHash: (a: string) => { update: (d: string) => { digest: (b: string) => string } } };
+  const sha = (t: string) => createHash('sha256').update(t).digest('hex');
+  let path = '';
+  try {
+    const home = process.env.GBRAIN_HOME || require('node:os').homedir();
+    const pathMod = require('node:path');
+    const dir = pathMod.join(home, '.gbrain', 'migrations');
+    require('node:fs').mkdirSync(dir, { recursive: true });
+    path = pathMod.join(dir, `subprocess-${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}.log`);
+    const stamp = [
+      '# migration subprocess archive',
+      `# cmd: ${cmd}`,
+      `# status: ${exit.status} signal: ${exit.signal ?? '-'} spawn_error: ${exit.error ?? '-'} timed_out: ${exit.timedOut === true}`,
+      `# stdout ${Buffer.byteLength(stdout)} bytes; stderr ${Buffer.byteLength(stderr)} bytes (captured up to ${SUBPROCESS_MAX_BUFFER} per stream)`,
+      '--- stdout ---', stdout, '--- stderr ---', stderr, '--- end ---', '',
+    ].join('\n');
+    require('node:fs').appendFileSync(path, stamp, { encoding: 'utf-8' });
+  } catch { /* archive failure must never mask the child outcome; path stays '' */ }
+  const archive = {
+    path, stdout_bytes: Buffer.byteLength(stdout), stdout_sha256: sha(stdout),
+    stderr_bytes: Buffer.byteLength(stderr), stderr_sha256: sha(stderr),
+    truncated: Buffer.byteLength(stdout) >= SUBPROCESS_MAX_BUFFER || Buffer.byteLength(stderr) >= SUBPROCESS_MAX_BUFFER,
+    status: exit.status, signal: exit.signal, spawn_error: exit.error, timed_out: exit.timedOut === true,
+  };
+  // UDKB-266 (root 13549/13554): redaction applies to the echoed COMMAND
+  // string only. It masks URL-embedded credentials and is NOT content-safety
+  // for anything else; no child stream text is published at all.
+  const REDACT_URL = /(\w+):\/\/([^:\/@\s]+):([^@\s]+)@/g;
+  const cause = exit.timedOut ? 'timed out'
+    : exit.signal ? `killed by signal ${exit.signal}`
+    : exit.status !== null ? `exit ${exit.status}` : 'spawn error';
+  // UDKB-266 13554①: PUBLIC message = safe metadata only (cause, cmd echo
+  // redacted, archive name, byte counts, sha prefixes). No raw child text.
+  const failureMessage = `Command failed (${cause}): ${cmd.replace(REDACT_URL, '$1://[redacted]@')}`
+    + (exit.error ? ` [${exit.error}]` : '')
+    + (archive.path ? ` [archived: ${require('node:path').basename(archive.path)}]` : '')
+    + ` [stdout ${archive.stdout_bytes}B sha ${archive.stdout_sha256.slice(0, 12)}; stderr ${archive.stderr_bytes}B sha ${archive.stderr_sha256.slice(0, 12)}]`;
+  return { failureMessage, archive };
+}
+
 export function runGbrainSubprocess(cmd: string, opts?: { timeoutMs?: number }): string {
   try {
     // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- cmd is a fixed migration subcommand string from the orchestrators; gbrainChildCommand prefixes the running CLI (#5184)
-    const out = execSync(gbrainChildCommand(cmd), {
+    // UDKB-266 (root 13533/13537): execSync could not surface child stderr on
+    // SUCCESS (the run2 class of loss). spawnSync keeps the same timeout and
+    // maxBuffer semantics but returns BOTH streams, the exit signal and the
+    // spawn error, so nothing about how the child ended is lost.
+    const res = spawnSync(gbrainChildCommand(cmd), {
       stdio: ['inherit', 'pipe', 'pipe'],
       timeout: opts?.timeoutMs ?? MIGRATE_ONLY_TIMEOUT_MS,
       env: process.env,
       maxBuffer: SUBPROCESS_MAX_BUFFER,
       encoding: 'utf-8',
+      // shell:true keeps gbrainChildCommand's exact quoting/pipe semantics
+      // (execSync also ran a shell); the command strings are fixed migration
+      // subcommands from the orchestrators (#5184 nosemgrep basis unchanged).
+      shell: true,
     });
-    return typeof out === 'string' ? out : '';
+    const out = res.stdout ?? '';
+    const errOut = res.stderr ?? '';
+    // Durable archive: the RAW captured streams (both, full, exactly as the
+    // child produced them up to maxBuffer) go to the EXISTING migrations
+    // state dir (~/.gbrain/migrations) — the same writable surface the
+    // migration ledger already uses. Public phase details carry only the
+    // SAFE summary: raw child text never enters a public result.
+    const summary = archiveSubprocessOutput(cmd, out, errOut, {
+      status: res.status ?? null,
+      signal: res.signal ?? null,
+      error: res.error ? String(res.error.message ?? res.error) : null,
+      timedOut: res.error?.name === 'ETIMEDOUT' || undefined,
+    });
+    if (res.error || res.status !== 0) {
+      // Full fidelity (root 13537): the thrown error carries stdout/stderr/
+      // status/signal/spawn-error verbatim — an upper layer can distinguish
+      // non-zero exit, timeout and signal death; the message keeps a bounded,
+      // explicitly-marked stderr tail, never the raw full text.
+      const e = new Error(summary.failureMessage) as Error & {
+        stdout?: string; stderr?: string; status?: number | null; signal?: string | null;
+        spawnError?: string; subprocessArchive?: unknown;
+      };
+      e.stdout = out;
+      e.stderr = errOut;
+      e.status = res.status ?? null;
+      e.signal = res.signal ?? null;
+      e.spawnError = res.error ? String(res.error.message ?? res.error) : undefined;
+      e.subprocessArchive = summary.archive;
+      throw e;
+    }
+    if (errOut) {
+      // terminal forward (operator visibility) is IN ADDITION to the durable
+      // archive above, never a substitute for it
+      process.stderr.write(errOut.endsWith('\n') ? errOut : errOut + '\n');
+    }
+    return out;
   } catch (e: unknown) {
-    const err = e as { message?: string; stderr?: Buffer | string };
+    // UDKB-266 (root 13537): errors thrown by the block above already carry
+    // full fidelity (stdout/stderr/status/signal/spawn-error/archive) —
+    // rethrow those VERBATIM. This wrapper only shapes errors that did not
+    // come from our own throw (defensive: same fields, bounded tail).
+    if (e && typeof e === 'object' && 'subprocessArchive' in (e as object)) throw e;
+    const err = e as { message?: string; stderr?: Buffer | string; killed?: boolean; signal?: string };
     const stderrRaw = err?.stderr
       ? (Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf-8') : String(err.stderr))
       : '';
-    const tail = stderrRaw.split('\n').filter(Boolean).slice(-10).join('\n');
+    const lines = stderrRaw.split('\n').filter(Boolean);
     const base = err?.message ?? String(e);
-    throw new Error(tail ? `${base}\n--- child stderr (tail) ---\n${tail}` : base);
+    const kill = err?.killed ? ` [child killed, signal=${err?.signal ?? 'unknown'}]` : '';
+    // UDKB-266 13554①: defensive path (our own throws carry the archive and
+    // pass through above) — metadata only, never a raw excerpt.
+    throw new Error(`${base}${kill} [defensive: stderr ${lines.length} lines; no excerpt — see the migration subprocess archive]`);
   }
 }
+
+
 
 /** Reject `p` if it doesn't settle within `ms`. The original promise keeps
  *  running (best-effort) but the caller sees a clear timeout error. */

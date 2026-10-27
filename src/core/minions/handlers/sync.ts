@@ -218,7 +218,14 @@ export function makeSyncHandler(engine: BrainEngine): MinionHandler {
       throw new UnrecoverableError(`Managed sync of source ${sourceId ?? 'default'} is ${result.status === 'blocked_by_failures' ? 'blocked' : 'stopped'}`
         + ` (${drain?.stop_reason ?? result.status}${drain?.remaining != null ? `, ${drain.remaining} entries left` : ''}). ${next?.why ?? ''}${next?.command ? ` Next: ${next.command}` : ''}`.trim());
     }
-    const followUp = drained.incomplete === true ? null : await settleRunMarkers(engine, sourceId ?? 'default', markersRead, { pulled: !noPull, full: false });
+    const _silentPull = typeof job.data.pull !== 'boolean' && typeof job.data.noPull !== 'boolean';
+    const _drainWritten = Number((drained as any)?.drain?.written ?? (drained as any)?.written ?? 0);
+    const _zeroProgress = result.added === 0 && result.modified === 0 && result.deleted === 0 && result.renamed === 0 && _drainWritten === 0;
+    const { sourceSyncShape } = await import('../../../core/notifier/nudge.ts');
+    const _managed = (await sourceSyncShape(engine, sourceId ?? 'default')).managed;
+    const _nextWillPull = noPull === true && !_managed && markersRead.some(m => m.intent === 'pull');
+    const followUp = drained.incomplete === true ? null : await settleRunMarkers(engine, sourceId ?? 'default', markersRead,
+        { pulled: !noPull, full: false, pullsUnavailable: _silentPull && noPull }, { queue: true, suppressFollowUp: _zeroProgress && !_nextWillPull });
     return { ...result, ...drained, embed_job_id: embedJobId, embed_skip_reason: embedSkipReason, ...(embedNotice ? { notice: embedNotice } : {}),
       ...(followUp ? { marker_follow_up: followUp } : {}) };
   };

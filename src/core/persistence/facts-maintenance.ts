@@ -25,8 +25,8 @@ import { currentVerifiedLocalWriter, localHostId } from './identity.ts';
 import { getWorktreeBinding, managedPersistenceEnabled, probeWorktreeWriter, type WorktreeBinding } from './ownership.ts';
 import { authorizeFactsBackstop } from './effect-facts.ts';
 import { admitWriteInTransaction, getWriteRequest, getWriteRequestById, receiptFor } from './journal.ts';
-import { assertPersistenceAccepting, awaitWrite, persistenceConsumerConfig, writeResponse } from './service.ts';
-import { MaintenanceWriteWait } from './maintenance-wait.ts';
+import { assertPersistenceAccepting, awaitWrite, persistenceConsumerConfig, waitForWrite, writeResponse } from './service.ts';
+import { MaintenanceWriteWait, maintenancePublishWaitMs } from './maintenance-wait.ts';
 import { digest, requireUuid, sha256 } from './digest.ts';
 import { isTerminal, type WriteAuthority, type WriteRequest } from './model.ts';
 import type { WriteReceipt } from './types.ts';
@@ -37,6 +37,8 @@ import type { TaintInput, WriteTrust } from '../trust/tier.ts';
 
 export interface ManagedFactsResult {
   inserted: number; duplicate: number; superseded: number; fact_ids: number[]; entity_slugs: string[]; write_requests: WriteReceipt[];
+  /** UDKB-181: binding verdict derived from the ACTUAL WriteRequest rows — 'recorded' only when every row's persisted intent.jobBinding matches the caller's AND state is committed. */
+  job_binding?: 'recorded' | 'not_recorded';
   /** #6506: candidates the automatic extraction skipped because the exact claim was forgotten in this source and visibility. */
   withdrawn_skipped?: number;
   /** #6333 shadow: same-page rewordings the managed preparer counted; nothing was dropped. */
@@ -52,8 +54,10 @@ export type FrozenExtractedFact = Omit<NewFact, 'embedding' | 'valid_from' | 'va
   entity_inferred?: InferredVia;
 };
 export interface ManagedFactIntent extends Record<string, unknown> {
-  kind: 'managed_facts_entity' | 'managed_facts_complete';
+  kind: 'managed_facts_entity' | 'managed_facts_complete' | 'managed_facts_continuation';
   batchKey: string; inputDigest: string; origin: ManagedFactOrigin | null; originalRequestId: string | null;
+  /** UDKB-181: dispatching scheduler run id persisted with the write request. */
+  jobBinding?: string | null;
   expected_revision?: string; facts?: FrozenExtractedFact[]; children?: string[];
   /** Direct single-fact writes keep writeSingleFact's supersession rule. */
   supersede?: true;
@@ -86,6 +90,8 @@ export interface ManagedFactsPart { index: number; of: number; deferred_facts: n
 export interface ManagedFactsSession {
   authority: WriteAuthority; binding: WorktreeBinding | null; config: GBrainConfig;
   batchKey: string; inputDigest: string; origin: ManagedFactOrigin | null; originalRequestId: string | null;
+  /** UDKB-181: the caller's dispatching scheduler run id. */
+  callerJobBinding?: string | null;
   completionRequestId: string;
   embedding?: FactEmbeddingSignature | null;
   /** #6048: the batch is keyed by its input alone and the caller asked to re-admit facts the canonical file check refused. */
@@ -314,6 +320,7 @@ export async function prepareManagedFactsSession(ctx: FactsBackstopCtx,
     // rechecked once the hold clears instead of replayed forever. #7402: a caller's explicit request_id keeps
     // returning its own recorded outcome, so it never rechecks.
     fileRefusalRetry: !ctx.requestId && (!!ctx.persistenceRequestId || ctx.reAdmitFileRefusals === true && seed === inputDigest),
+    callerJobBinding: typeof ctx.requestIntent?.job_binding === 'string' ? ctx.requestIntent.job_binding : null,
     inputKeyed: seed === inputDigest,
     wait: new MaintenanceWriteWait(ctx.deadlineAtMs ?? null), ...(ctx.abortSignal ? { signal: ctx.abortSignal } : {}),
     ...(captureGateLaneForSource(ctx.source) ? { captureSource: ctx.source } : {}),
@@ -345,12 +352,14 @@ async function collectManagedFacts(engine: BrainEngine, session: ManagedFactsSes
   let pending: WriteRequest | null = null;
   let failed: WriteRequest | null = null;
   let committed = 0;
+  const finishedRows: WriteRequest[] = [];
   for (const row of rows) {
     if ((row.intent?.inputDigest ?? row.outcome?.input_digest) !== session.inputDigest) throw opError('idempotency_conflict', 'The fact request ID was already used with different extraction input.',
       `Request ${row.request_id} in source ${row.source_id} was accepted for different extraction input, so this extraction was not merged into it. Give this extraction a new request_id; read the receipt to see the original.`,
       { fix: receiptFix(row.request_id) });
     await authorizeStoredRequest(engine, row);
     const finished = session.wait.observe((await awaitWrite(engine, row, session.config, { waitMs: session.wait.ms(), signal: session.signal })).row);
+    finishedRows.push(finished);
     result.write_requests.push(receiptFor(finished));
     if (finished.state !== 'committed') {
       if (!isTerminal(finished)) pending ??= finished;
@@ -381,8 +390,227 @@ async function collectManagedFacts(engine: BrainEngine, session: ManagedFactsSes
     }
   }
   if (refused.length) result.refused = refused.map(row => ({ slug: row.slug, code: row.error_code!, request_id: row.request_id }));
+  // UDKB-181: binding verdict from the ACTUAL WriteRequest rows (not receipts,
+  // which don't carry intent). 'recorded' only when every row's persisted
+  // intent.jobBinding matches the caller's AND every row reached committed.
+  // UDKB-237 F2: rows of a batch whose COMPLETION has a committed
+  // continuation attributed to THIS run's binding also pass — history rows
+  // stay untouched; the append-only continuation is the proof. Batch-scoped:
+  // `rows` carries the batch's own completion row, so one query resolves it.
+  if (session.callerJobBinding !== null) {
+    let attributed = false;
+    const needsContinuation = finishedRows.some(finished =>
+      (finished.intent as ManagedFactIntent | null)?.jobBinding !== session.callerJobBinding);
+    if (needsContinuation && rows.length > 0) {
+      const completionIds = rows
+        .filter(r => (r.intent?.kind ?? r.outcome?.kind) === 'managed_facts_complete')
+        .map(r => r.request_id);
+      if (completionIds.length) {
+        const found = await engine.executeRaw<{ request_id: string }>(
+          `SELECT request_id FROM persistence_requests
+           WHERE operation='extract_facts' AND state='committed'
+             AND intent->>'kind'='managed_facts_continuation'
+             AND intent->>'attributedJobBinding'=$1
+             AND intent->'continuationOf'->>'completionRequestId' = ANY($2::text[])
+             AND source_id=$3 AND source_incarnation=$4::uuid
+             AND principal_kind=$5 AND principal_id=$6`,
+          [session.callerJobBinding, completionIds, session.authority.sourceId, session.authority.sourceIncarnation, session.authority.principal.kind, session.authority.principal.id]);
+        attributed = found.length > 0;
+      }
+    }
+    result.job_binding = finishedRows.length > 0
+      && finishedRows.every(finished =>
+          ((finished.intent as ManagedFactIntent | null)?.jobBinding === session.callerJobBinding
+           || attributed)
+          && finished.state === 'committed')
+        ? 'recorded' : 'not_recorded';
+  }
   return result;
 }
+
+
+// ============================================================
+// UDKB-237 F2 (root 2026-10-10): append-only completion attribution.
+// A committed historical batch whose rows never recorded a jobBinding can
+// be attributed to a NEW run by appending ONE continuation request that
+// proves the original completion is real (re-verified at append time) —
+// history rows are never rewritten, no extraction path is reachable, and
+// admission stays exactly the existing extract_facts chain.
+// ============================================================
+
+export interface ContinuationTarget {
+  /** The ORIGINAL completion request id (e.g. 47a616ea-…, caller-shaped). */
+  completionRequestId: string;
+  /** The original batch input digest (64-hex) — binds the attributed content. */
+  expectedInputDigest: string;
+  /** The original outcome fact ids — re-verified row-level against the DB. */
+  expectedFactIds: number[];
+}
+
+function checkedContinuationTarget(value: unknown): ContinuationTarget {
+  const target = value as ContinuationTarget | null;
+  if (!target || typeof target.completionRequestId !== 'string' || typeof target.expectedInputDigest !== 'string'
+      || !Array.isArray(target.expectedFactIds) || target.expectedFactIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+    throw opError('idempotency_conflict', 'The continuation target is invalid.',
+      'A completion attribution requires its stored completion request, input digest and exact fact ids; nothing was attributed.');
+  }
+  return { completionRequestId: target.completionRequestId, expectedInputDigest: target.expectedInputDigest,
+    expectedFactIds: [...target.expectedFactIds].sort((a, b) => a - b) };
+}
+
+function assertContinuationTarget(stored: unknown, supplied: ContinuationTarget): ContinuationTarget {
+  const target = checkedContinuationTarget(stored);
+  if (JSON.stringify(target) !== JSON.stringify(checkedContinuationTarget(supplied))) {
+    throw opError('idempotency_conflict', 'This continuation was already accepted for a different target.',
+      'The original completion request, input digest or fact ids differ from this attribution; read the stored receipt. Nothing was attributed again.');
+  }
+  return target;
+}
+
+function continuationRequestIdFor(target: ContinuationTarget, jobBinding: string): string {
+  // Deterministic per (completion, binding): same request retried (also
+  // concurrently) resolves to ONE row — the loser re-reads and replays.
+  const hex = digest(['managed-continuation-v1', target.completionRequestId, jobBinding]);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+async function continuationOutcome(engine: BrainEngine, session: ManagedFactsSession,
+                                    target: ContinuationTarget): Promise<ManagedFactsResult> {
+  const factIds = [...target.expectedFactIds].sort((a, b) => a - b);
+  return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: factIds, entity_slugs: [],
+    write_requests: [], job_binding: 'recorded' };
+}
+
+
+export async function attributeManagedCompletion(
+  engine: BrainEngine, session: ManagedFactsSession, target: ContinuationTarget,
+): Promise<ManagedFactsResult> {
+  if (typeof session.callerJobBinding !== 'string' || !session.callerJobBinding) {
+    throw opError('permission_denied', 'Completion attribution requires the calling run\'s job binding.',
+      'extract_facts was asked to continue_completion without a job_binding; nothing was attributed. Re-dispatch with the run\'s job_binding.');
+  }
+  target = checkedContinuationTarget(target);
+  const requestId = continuationRequestIdFor(target, session.callerJobBinding);
+
+  // §52: ONE transaction, anchored on the ORIGINAL completion row lock —
+  // FOR UPDATE serializes every attribution of the same completion (any
+  // binding), so check-then-insert cannot double-pass. Same binding under
+  // the lock = replay (byte-identical receipt, no second row); a different
+  // binding = continuation_conflict (contention resolved fail-closed).
+  const out = await engine.transaction(async tx => {
+    const locked = await tx.executeRaw<WriteRequest>(
+      'SELECT * FROM persistence_requests WHERE request_id=$1::uuid AND source_id=$2 AND source_incarnation=$3::uuid AND principal_kind=$4 AND principal_id=$5 FOR UPDATE',
+      [target.completionRequestId, session.authority.sourceId, session.authority.sourceIncarnation,
+        session.authority.principal.kind, session.authority.principal.id]);
+    const completion = locked[0];
+    if (!completion || completion.state !== 'committed' || completion.operation !== 'extract_facts'
+        || completion.slug !== '__managed_facts_complete__'
+        || (completion.intent as ManagedFactIntent | null)?.kind !== 'managed_facts_complete'
+        || completion.source_id !== session.authority.sourceId
+        || completion.source_incarnation !== session.authority.sourceIncarnation
+        || completion.principal_kind !== session.authority.principal.kind
+        || completion.principal_id !== session.authority.principal.id) {
+      throw opError('invalid_params', 'The original completion credential is missing or not committed.',
+        `Request ${target.completionRequestId} is not a committed managed-facts completion of this writer and source, so nothing was attributed. Read the write's receipt; attribution requires the real completion.`);
+    }
+    // Existing attribution of THIS completion (any binding) — decided under
+    // the lock, never by a stale pre-check.
+    const existing = await tx.executeRaw<WriteRequest>(
+      `SELECT * FROM persistence_requests
+       WHERE operation='extract_facts' AND state IN ('accepted','processing','committed')
+         AND intent->>'kind'='managed_facts_continuation'
+         AND intent->'continuationOf'->>'completionRequestId'=$1
+         AND source_id=$2 AND source_incarnation=$3::uuid AND principal_kind=$4 AND principal_id=$5
+       ORDER BY created_at LIMIT 1`, [target.completionRequestId, session.authority.sourceId, session.authority.sourceIncarnation,
+         session.authority.principal.kind, session.authority.principal.id]);
+    if (existing.length) {
+      const prior = existing[0];
+      const priorIntent = prior.intent as (ManagedFactIntent & { attributedJobBinding?: string }) | null;
+      if (priorIntent !== null && priorIntent.attributedJobBinding === session.callerJobBinding) {
+        if (prior.source_id !== session.authority.sourceId || prior.source_incarnation !== session.authority.sourceIncarnation
+            || prior.principal_kind !== session.authority.principal.kind || prior.principal_id !== session.authority.principal.id
+            || prior.slug !== '__managed_facts_continuation__') {
+          throw opError('permission_denied', 'The continuation belongs to another authority.', 'Nothing was attributed; read the original writer/source receipt.');
+        }
+        const storedTarget = assertContinuationTarget(priorIntent.continuationOf, target);
+        return { replay: true, row: prior, target: storedTarget } as const;
+      }
+      throw opError('idempotency_conflict', 'This completion is already attributed to another run.',
+        `Completion ${target.completionRequestId} already has a continuation attributed to run ${JSON.stringify(priorIntent?.attributedJobBinding)}; nothing was attributed twice.`);
+    }
+    // Prove the original batch is real and whole — re-verified NOW.
+    const children = ((completion.intent as ManagedFactIntent).children ?? []) as string[];
+    if (!children.length) throw opError('storage_error', 'The completion names no entity rows.', 'The completion request has no children; nothing was attributed.');
+    const entityRows = await tx.executeRaw<WriteRequest>(
+      "SELECT * FROM persistence_requests WHERE id = ANY($1::uuid[]) AND operation='extract_facts' AND source_id=$2 AND source_incarnation=$3::uuid AND principal_kind=$4 AND principal_id=$5",
+      [children, session.authority.sourceId, session.authority.sourceIncarnation, session.authority.principal.kind, session.authority.principal.id]);
+    if (entityRows.length !== children.length) {
+      throw opError('storage_error', 'The accepted facts batch is partial.',
+        'Some entity rows named by the completion are missing, so the batch is partial; nothing was attributed.');
+    }
+    const digestIn = (completion.intent as ManagedFactIntent).inputDigest;
+    const factIds = [...target.expectedFactIds].sort((a, b) => a - b);
+    const outcomeIds: number[] = [];
+    for (const row of entityRows) {
+      if (row.state !== 'committed' || row.operation !== 'extract_facts'
+          || row.source_id !== session.authority.sourceId || row.source_incarnation !== session.authority.sourceIncarnation
+          || row.principal_kind !== session.authority.principal.kind || row.principal_id !== session.authority.principal.id
+          || (row.intent as ManagedFactIntent)?.kind !== 'managed_facts_entity') {
+        throw opError('storage_error', 'The accepted facts batch is partial.',
+          `Entity request ${row.request_id} is ${row.state}, so the batch is partial; nothing was attributed.`);
+      }
+      const rowDigest = (row.intent?.inputDigest ?? row.outcome?.input_digest);
+      if (rowDigest !== digestIn || rowDigest !== target.expectedInputDigest) {
+        throw opError('idempotency_conflict', 'The attributed digest does not match the original batch.',
+          `Entity request ${row.request_id} carries input digest ${JSON.stringify(rowDigest)}, not the pinned ${JSON.stringify(target.expectedInputDigest)}; nothing was attributed.`);
+      }
+      outcomeIds.push(...((row.outcome?.fact_ids as number[] | undefined) ?? []));
+    }
+    outcomeIds.sort((a, b) => a - b);
+    if (JSON.stringify(outcomeIds) !== JSON.stringify(factIds)) {
+      throw opError('idempotency_conflict', 'The attributed fact ids do not match the original batch.',
+        'The completion\'s entity outcomes name different fact ids than the pinned expected_fact_ids; nothing was attributed.');
+    }
+    const dbIds = (await tx.executeRaw<{ id: number }>(
+      'SELECT id FROM facts WHERE write_request_id = ANY($1::uuid[]) ORDER BY id', [children])
+    ).map(r => Number(r.id));
+    if (JSON.stringify(dbIds) !== JSON.stringify(factIds)) {
+      throw opError('storage_error', 'The facts rows no longer match the completion.',
+        'The database facts written by the original batch do not match the pinned fact ids; nothing was attributed.');
+    }
+    const continuationKey = digest(['managed-continuation-v1', target.completionRequestId, session.callerJobBinding]);
+    const intent: ManagedFactIntent & { attributedJobBinding: string; continuationOf: ContinuationTarget } = {
+      kind: 'managed_facts_continuation', batchKey: continuationKey,
+      inputDigest: target.expectedInputDigest, origin: null, originalRequestId: null,
+      children, attributedJobBinding: session.callerJobBinding as string, continuationOf: target,
+    };
+    const admitted = await admitWriteInTransaction(tx, {
+      principal: session.authority.principal, authority: session.authority,
+      operation: 'extract_facts', sourceId: session.authority.sourceId,
+      sourceIncarnation: session.authority.sourceIncarnation,
+      worktreeId: session.binding?.worktree_id, topologyGeneration: session.binding?.topology_generation,
+      requestId, slug: '__managed_facts_continuation__', pageId: null,
+      callerIntent: intent, intent,
+    });
+    return { replay: false, row: admitted, target } as const;
+  });
+
+  // Finish/wait OUTSIDE the write transaction, like every managed write.
+  let finished: WriteRequest;
+  await authorizeStoredRequest(engine, out.row);
+  if (out.replay) {
+    finished = out.row.state === 'committed' ? out.row
+      : await waitForWrite(engine, out.row, session.config, maintenancePublishWaitMs());
+  } else {
+    finished = await waitForWrite(engine, out.row, session.config, maintenancePublishWaitMs());
+  }
+  writeResponse(finished);
+  const finalTarget = assertContinuationTarget((finished.intent as ManagedFactIntent & { continuationOf?: unknown })?.continuationOf, out.target);
+  const result = await continuationOutcome(engine, session, finalTarget);
+  result.write_requests = [receiptFor(finished)];
+  return result;
+}
+
 
 export async function resumeManagedFacts(engine: BrainEngine, session: ManagedFactsSession): Promise<ManagedFactsResult | null> {
   const stored = await storedBatch(engine, session);
@@ -619,7 +847,7 @@ export async function publishManagedFacts(engine: BrainEngine, session: ManagedF
       { fix: pageFix(sourceId, slug) });
     const intent: ManagedFactIntent = { kind: 'managed_facts_entity', batchKey: session.batchKey,
       inputDigest: session.inputDigest, origin: session.origin, originalRequestId: session.originalRequestId,
-      embedding: session.embedding ?? null, ...(options.supersede ? { supersede: true as const } : {}),
+      jobBinding: session.callerJobBinding, embedding: session.embedding ?? null, ...(options.supersede ? { supersede: true as const } : {}),
       ...(options.attributeFallback ? { attribute_fallback: true as const } : {}),
       ...(options.withdrawn === 'skip' ? { withdrawn: 'skip' as const } : {}),
       ...(session.captureSource ? { capture_source: session.captureSource } : {}),
@@ -669,7 +897,7 @@ async function admitManagedFactsBatch(engine: BrainEngine, session: ManagedFacts
     const accepted: WriteRequest[] = [];
     for (const input of [...inputs, { slug: '__managed_facts_complete__', pageId: null, intent: {
       kind: 'managed_facts_complete', batchKey: session.batchKey, inputDigest: session.inputDigest,
-      origin: session.origin, originalRequestId: session.originalRequestId, children,
+      origin: session.origin, originalRequestId: session.originalRequestId, jobBinding: session.callerJobBinding, children,
       ...(session.captureSource ? { capture_source: session.captureSource } : {}) } as ManagedFactIntent }]) {
       if (signal?.aborted) throw new DOMException('Fact extraction was aborted before admission.', 'AbortError');
       await authorizePageVisibility(tx, session.authority, input.slug);

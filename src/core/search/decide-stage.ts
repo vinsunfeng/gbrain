@@ -25,6 +25,7 @@ import { isProtectedResult } from '../ai/decide/protection.ts';
 import { writeReceipts } from '../ai/decide/receipts.ts';
 import { rerankQuestions } from '../ai/decide/rerank-adapter.ts';
 import { createQueryBudget, runShadow, sampled, stageDeadlineMs, type DecideQueryBudget } from '../ai/decide/runtime.ts';
+import { getRecipe } from '../ai/recipes/index.ts';
 import { listCalibrations, pageSubject, recentResolvedModels, type CalibrationRow } from '../ai/decide/store.ts';
 import { DecideError, partialOf, type DecideMode, type DecidePartial, type DecideQuestion, type DecideResult, type DecideSlot } from '../ai/decide/types.ts';
 import { candidateItem, injectionCoPack, launchSearchIntent, startQueryAnswerability, type AnswerabilityVerdict, type IntentAsk } from './decide-retrieval.ts';
@@ -243,7 +244,19 @@ async function evidenceStage(ctx: DecideSearchContext, query: string, pool: Sear
   const s3Requested = policy !== undefined && policy.requested !== 'off';
   const coRequested = coPackHandlers.filter((h) => ctx.policies[h.slot] && ctx.policies[h.slot]!.requested !== 'off');
   if (!s3Requested && coRequested.length === 0) return pool;
-  const judged = pool.slice(0, EVIDENCE_MAX_CANDIDATES);
+  // UDKB-251 (paid #12324 A1/A2/A4): a sys: decide provider declares a native
+  // max_candidates capacity; the SAME judged subset feeds the S3 evidence
+  // questions AND every S5 co-pack question (injection included). Judging
+  // top-K shrinks BOTH question sets; the unjudged tail keeps its position
+  // and its evidence/injection actions are simply not evaluated — an explicit
+  // coverage gap (kept-tail semantics, receipts show the judged subset only),
+  // never a safety PASS.
+  const sysCap = (() => {
+    if (!ctx.cfg.provider.startsWith('sys:')) return undefined;
+    const id = ctx.cfg.provider.slice(4, ctx.cfg.provider.indexOf(':', 4));
+    return getRecipe(id)?.touchpoints.decide?.max_candidates;
+  })();
+  const judged = pool.slice(0, sysCap ?? EVIDENCE_MAX_CANDIDATES);
   const questions = judged.map((r, i) => evidenceQuestion(`evidence:${i}`, i, candidateItem(r), isProtectedResult(r)));
   const subjectFor = (q: DecideQuestion): [string, string] => [q.id, pageSubject(judged[q.rank!]!.source_id, judged[q.rank!]!.slug)];
   const subjects = Object.fromEntries(questions.map(subjectFor));
@@ -279,12 +292,12 @@ async function evidenceStage(ctx: DecideSearchContext, query: string, pool: Sear
     const failAll = (reason: string, outcome: 'skipped' | 'error', partial?: DecidePartial) => {
       if (s3Runs) {
         if (seen(policy)) ctx.meta.evidence = { mode: policy.requested, effective: 'off', provider: policy.provider, skipped: reason };
-        void writeReceipts(ctx.engine, { ...receiptBase, mode: modeOf(policy), outcomes: {}, fallbackOutcome: outcome, reason, partial });
+        void writeReceipts(ctx.engine, { ...receiptBase, mode: modeOf(policy), outcomes: {}, fallbackOutcome: outcome, reason: partial ? `${reason}; partial-answer-returned-unapplied` : reason, partial });
       }
       for (const h of coPacked) {
         const hp = ctx.policies[h.slot]!;
         if (seen(hp)) ctx.meta[h.slot] = { mode: hp.requested, effective: 'off', provider: hp.provider, skipped: reason };
-        void writeReceipts(ctx.engine, { ...coBase(h), mode: modeOf(hp), outcomes: {}, fallbackOutcome: outcome, reason, partial });
+        void writeReceipts(ctx.engine, { ...coBase(h), mode: modeOf(hp), outcomes: {}, fallbackOutcome: outcome, reason: partial ? `${reason}; partial-answer-returned-unapplied` : reason, partial });
       }
       return { pool };
     };

@@ -22,6 +22,8 @@ import { holdSearchConnection } from './search/connection-budget.ts';
 import { traceSqlOptions } from './sql-trace.ts';
 import { hasPostgresCancellationCapability, postgresCancellationUnavailable, reserveWithCancellation } from './postgres-engine/cancellation.ts';
 import { runBoundedStatement } from './postgres-engine/bounded-statement.ts';
+import { withUnboundedStatementCorrelation } from './postgres-engine/statement-annotate.ts';
+import { statementOrigin } from './postgres-engine/statement-origin.ts';
 import { needsJitOff, runJitOffStatement } from './postgres-engine/jit-off-statement.ts';
 import { retrySchemaReplayOnDeadlock, schemaDiagnosticConnection, withSchemaLockTimeout } from './postgres-engine/schema-lock-timeout.ts';
 export { hasPostgresCancellationCapability } from './postgres-engine/cancellation.ts';
@@ -2958,12 +2960,17 @@ export class PostgresEngine implements BrainEngine {
     throwIfRequestAborted();
     this.checkoutGauge.acquire('raw');
     try {
-      if (opts?.jitOff && await needsJitOff(this.sql, this._pageTransaction)) return await runJitOffStatement<T>(this.sql, this._pageTransaction, sql, params, opts, (c, s, p, o) => this.runUnsafe(c, s, p, o), () => this.checkoutGauge.checkedOut());
+      if (opts?.jitOff && await needsJitOff(this.sql, this._pageTransaction)) return await withUnboundedStatementCorrelation(statementOrigin(), () => runJitOffStatement<T>(this.sql, this._pageTransaction, sql, params, opts, (c, s, p, o) => this.runUnsafe(c, s, p, o), () => this.checkoutGauge.checkedOut()));
       // #6278: a transaction-local statement_timeout, which holds through a transaction-mode pooler (postgres-engine/bounded-statement.ts).
       if (opts?.timeoutMs !== undefined && !this._pageTransaction) {
         return await runBoundedStatement<T>(this.sql, sql, params, { ...opts, timeoutMs: opts.timeoutMs }, () => this.checkoutGauge.checkedOut());
       }
-      return await retryReadOnlyAutocommit(this.sql, c => this.runUnsafe<T>(c, sql, params, opts));
+      // UDKB-266 (root 13549): UNBOUNDED legs keep their native budget; this
+      // only annotates a rejection at the boundary with the ALS consumer
+      // label so status/sync-operator main reads stay caller-distinguishable
+      // without imposing any timeout. The vanilla #4062 read-only autocommit
+      // retry sits INSIDE the annotation so a retried read stays correlated.
+      return await withUnboundedStatementCorrelation(statementOrigin(), () => retryReadOnlyAutocommit(this.sql, c => this.runUnsafe<T>(c, sql, params, opts)));
     } finally {
       this.checkoutGauge.release('raw');
     }

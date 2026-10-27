@@ -93,7 +93,7 @@ async function config(engine: BrainEngine): Promise<GBrainConfig> {
   return await loadConfigWithEngine(engine, loadConfig()) ?? { engine: engine.kind } as GBrainConfig;
 }
 export async function runReconcilePreview(engine: BrainEngine, params: Record<string, unknown>): Promise<Record<string, unknown> & { preview: ReconcileArtifact }> {
-  strictReconcileKeys(params, ['source_id', 'slug', 'from', 'decisions', 'output_path', 'auto_additive', 'accept_suggested', 'adopt_slug_path'], ['source_id', 'slug']);
+  strictReconcileKeys(params, ['source_id', 'slug', 'from', 'decisions', 'output_path', 'auto_additive', 'accept_suggested', 'adopt_slug_path', 'admit_missing_origin', 'admit_prior_witness'], ['source_id', 'slug']);
   const auto = params.auto_additive === true;
   if (params.auto_additive !== undefined && typeof params.auto_additive !== 'boolean'
     || params.accept_suggested !== undefined && (typeof params.accept_suggested !== 'boolean' || !auto)) {
@@ -114,7 +114,9 @@ export async function runReconcilePreview(engine: BrainEngine, params: Record<st
   if (from && (from.preconditions.source_id !== sourceId || from.preconditions.slug !== slug)) throw opError('invalid_params', 'The previous preview names a different page.',
     `Use the preview made for ${slug} in '${sourceId}', or run the command with the source and slug that preview file names.`);
   const state = await readReconcileState(engine, sourceId, slug, from?.preconditions.assessment_at,
-    { adoptSlugPath: params.adopt_slug_path === true || (from !== undefined && reconcilePreviewAdopts(from)) });
+    { adoptSlugPath: params.adopt_slug_path === true || (from !== undefined && reconcilePreviewAdopts(from)),
+    admitMissingOrigin: params.admit_missing_origin === true || (from !== undefined && from.preconditions.admitted_missing_origin === true),
+    ...((params as any).admit_prior_witness !== undefined ? { exemptExactWitness: (params as any).admit_prior_witness } : {}) });
   if (from) assertPreimages(from, state);
   const database = reconcileCanonical(state.snapshot.page, state.snapshot.tags);
   const classification = auto ? classifyDrift(state.file, database) : undefined;
@@ -146,7 +148,7 @@ export async function runReconcilePreview(engine: BrainEngine, params: Record<st
     result_digest: preview.result_digest, preview };
 }
 export async function runReconcileApply(engine: BrainEngine, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-  strictReconcileKeys(params, ['source_id', 'slug', 'preview', 'request_id', 'keep_file_bytes'], ['source_id', 'slug', 'preview', 'request_id']);
+  strictReconcileKeys(params, ['source_id', 'slug', 'preview', 'request_id', 'keep_file_bytes', 'admit_prior_witness'], ['source_id', 'slug', 'preview', 'request_id']);
   if (params.keep_file_bytes !== undefined && params.keep_file_bytes !== true) throw opError('invalid_params', 'keep_file_bytes is true or absent.',
     'Pass keep_file_bytes: true to leave a canonical file that already holds the resolved result byte for byte, or omit it.');
   const { sourceId, slug, authority } = await authorizeReconcile(engine, params.source_id, params.slug);
@@ -206,7 +208,9 @@ export async function admitReconcileArtifact<T>(engine: BrainEngine, input: { so
   try {
     assertPersistenceAccepting(engine);
     await assertReconcileSize(engine, artifact);
-    const adopt = reconcileReadOptions(artifact);
+    const adopt = { ...reconcileReadOptions(artifact),
+      admitMissingOrigin: artifact.preconditions.admitted_missing_origin === true,
+      ...((artifact.preconditions as any).admitted_prior_witness ? { exemptExactWitness: JSON.parse((artifact.preconditions as any).admitted_prior_witness) } : {}) };
     const state = await readReconcileState(engine, sourceId, slug, artifact.preconditions.assessment_at, adopt);
     assertPreimages(artifact, state);
     assertAutoDecisions(artifact.auto_decisions ?? [], state.file, reconcileCanonical(state.snapshot.page, state.snapshot.tags), artifact.decisions);

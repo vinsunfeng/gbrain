@@ -52,7 +52,7 @@ export interface SourceLinkReconciliationResult {
   linksCreated: number;
   linksRemoved: number;
   nextAfterSlug?: string;
-  unresolved: Array<{ originSlug: string; field?: string; target: string; reason: 'missing_target' | 'cross_source' | 'target_type_mismatch' }>;
+  unresolved: Array<{ originSlug: string; field?: string; target: string; reason: 'missing_target' | 'cross_source' | 'target_type_mismatch' | 'exact_mismatch' }>;
   failures: Array<{ originSlug?: string; code: string }>;
 }
 

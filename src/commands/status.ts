@@ -180,6 +180,19 @@ export interface StatusReport {
  * abandoned — the process is a one-shot, so a stranded read is fine). `ms`
  * undefined / <=0 means "no deadline" and the promise is awaited as-is.
  */
+
+// UDKB-266 (root 13539; internal-audit B1): attribute each section's bounded
+// statements (ALS). THUNK form — wrapping an already-created promise is a
+// no-op because the ALS context is fixed at promise creation. Note (audit
+// B1): the 292 status section reads do not pass timeoutMs, so they do not
+// traverse runBoundedStatement today; this label is wired for any bounded
+// statement the section DOES issue, and the 'status consumer live' claim in
+// the matrix is accordingly scoped to 'wired; bounded face partial'.
+export async function sectionWithName<T>(name: string, make: () => Promise<T>): Promise<T> {
+  const { withStatementOrigin } = await import('../core/postgres-engine/statement-origin.ts');
+  return withStatementOrigin(`status:${name}`, make);
+}
+
 export async function withSectionDeadline<T>(
   p: Promise<T>,
   ms: number | undefined,
@@ -496,8 +509,8 @@ async function buildLocalReport(
 
   if (want('sync')) {
     try {
-      report.sync = await withSectionDeadline(
-        (async () => {
+      report.sync = await withSectionDeadline(sectionWithName('sync',
+        async () => {
           const sources = await engine.executeRaw<{
             id: string;
             name: string;
@@ -508,7 +521,7 @@ async function buildLocalReport(
             engine,
             sources.map((s) => ({ id: s.id, name: s.name, local_path: s.local_path, config: s.config ?? {} })),
           );
-        })(),
+        }),
         remaining(),
         () => markStale('sync'),
       );
@@ -524,13 +537,13 @@ async function buildLocalReport(
   }
   if (want('cycle')) {
     try {
-      report.cycle = await withSectionDeadline(buildCycleSnapshot(engine), remaining(), () => markStale('cycle'));
+      report.cycle = await withSectionDeadline(sectionWithName('cycle', () => buildCycleSnapshot(engine)), remaining(), () => markStale('cycle'));
     } catch (err) {
       warnings.push(`cycle section failed: ${(err as Error).message}`);
     }
   }
   if (want('locks')) {
-    report.locks = await withSectionDeadline(buildLocks(engine), remaining(), () => markStale('locks'));
+    report.locks = await withSectionDeadline(sectionWithName('locks', () => buildLocks(engine)), remaining(), () => markStale('locks'));
   }
   if (want('workers')) {
     report.workers = buildWorkerSummary();

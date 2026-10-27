@@ -160,7 +160,7 @@ function previewCommand(sourceId: string, opts: RepairPlanOptions): string {
     : opts.allDrifted ? ` --all-drifted${opts.driftClass ? ` --class ${opts.driftClass}` : ''}${opts.since ? ` --since ${opts.since}` : ''}`
     : [...(opts.slugs ?? []).map(slug => ` --slug ${slug}`), ...(opts.requests ?? []).map(id => ` --request ${id}`)].join('');
   const globs = [...(opts.only ?? []).flatMap(glob => ['--only', glob]), ...(opts.skip ?? []).flatMap(glob => ['--skip', glob])];
-  return `gbrain repair file-drift --source ${sourceId}${select}${globs.length ? ` ${shellQuote(globs)}` : ''} --prefer ${opts.prefer ?? '<file|database>'}`;
+  return `gbrain repair file-drift --source ${sourceId}${select}${globs.length ? ` ${shellQuote(globs)}` : ''} --prefer ${opts.prefer ?? '<file|database>'}${opts.adoptSlugPath ? ' --adopt-slug-path' : ''}`;
 }
 
 /** Whether a canonical file path passes the `--only` / `--skip` globs (no `--only`: every path; an unknown path only then). */
@@ -412,6 +412,11 @@ function validateOptions(scope: RepairScope, opts: RepairPlanOptions | undefined
     + `Keep them database-only with --prefer database, or preview one page alone with --slug when its deletion is really intended.`);
   if (opts.driftClass && !opts.allDrifted) throw opError('invalid_params', '--class only narrows --all-drifted.', `Drop --class, or use it with --all-drifted: ${usage}`);
   if (opts.since && !opts.allDrifted) throw opError('invalid_params', '--since only narrows --all-drifted.', `Drop --since, or use it with --all-drifted: ${usage}`);
+  // #udkb266: the adoption opt-in only means something on an explicit selection;
+  // without one the bare survey route would silently ignore it.
+  if (opts.adoptSlugPath && !(opts.slugs?.length || opts.requests?.length || opts.allDrifted))
+    throw opError('invalid_params', '--adopt-slug-path needs an explicit selection.',
+      `Pass it with --slug, --request or --all-drifted: ${usage} --adopt-slug-path`);
   if (opts.driftClass && !(DRIFT_CLASSES as readonly string[]).includes(opts.driftClass)) throw opError('invalid_params', `Unknown drift class '${opts.driftClass}'.`,
     `Pass one of ${DRIFT_CLASSES.join(', ')}; the conflict audit lists each drifted page's class.`);
   for (const slug of opts.slugs ?? []) {
@@ -479,11 +484,16 @@ async function refuseForeignOrigin(engine: BrainEngine, sourceId: string, slug: 
  * human decision. The caller runs it as the trusted local CLI and has checked the page is still drifted.
  */
 export async function prepareDriftPage(engine: BrainEngine, sourceId: string, slug: string, prefer: DriftSide, assessmentAt: string,
-  opts: { fileGone?: boolean } = {}): Promise<ArtifactPage> {
+  opts: { fileGone?: boolean; adoptGoneOrigin?: boolean } = {}): Promise<ArtifactPage> {
   const snapshotRow = await engine.readPageSnapshot(slug, { sourceId });
   if (snapshotRow?.page.source_path) await refuseForeignOrigin(engine, sourceId, slug, snapshotRow.page.source_path);
-  const adopt = !opts.fileGone && !!snapshotRow && !snapshotRow.page.source_path && !snapshotRow.page.source_uri;
-  const state = await readReconcileState(engine, sourceId, slug, assessmentAt, { adoptSlugPath: adopt, ...(opts.fileGone ? { fileGone: true } : {}) });
+  // #udkb266: origin-less pages adopt the slug path on the ordinary drift leg as before; the fileGone
+  // leg adopts ONLY under the explicit --adopt-slug-path opt-in (vanilla refuses there: the recreate
+  // must never fabricate a path choice silently).
+  const adopt = !!snapshotRow && !snapshotRow.page.source_path && !snapshotRow.page.source_uri
+    && (!opts.fileGone || opts.adoptGoneOrigin === true);
+  const state = await readReconcileState(engine, sourceId, slug, assessmentAt,
+    { adoptSlugPath: adopt, ...(opts.fileGone ? { fileGone: true, ...(opts.adoptGoneOrigin ? { fileGoneAdopted: true } : {}) } : {}) });
   if (opts.fileGone && state.pins.raw_file_hash !== ABSENT_FILE_HASH) throw opError('source_changed', 'The canonical file reappeared during the preview.',
     `Nothing was written. The canonical file of ${slug} in '${sourceId}' exists again; preview the page again.`);
   if (adopt && state.originSourcePath) await refuseForeignOrigin(engine, sourceId, slug, state.originSourcePath);
@@ -521,11 +531,11 @@ async function fileGonePage(engine: BrainEngine, sourceId: string, slug: string,
   if (opts.prefer === 'file' && !await ghostFileBacked(engine, now.ghost, now.owner)) return { skip: DATABASE_AHEAD_CODE, detail: databaseAheadDetail(now.ghost) };
   if (opts.prefer === 'file') return { page: { slug, prefer: 'file', exceptions: [], soft_delete: { ghost: now.ghost, owner: now.owner } },
     detail: `soft-deletes the page: its file ${now.ghost.path} is gone from the last commit (purged after ${GHOST_PURGE_FUSE_HOURS} h; gbrain restore ${slug} --force undoes it until then)` };
-  const page = await prepareDriftPage(engine, sourceId, slug, 'database', assessmentAt, { fileGone: true });
+  const page = await prepareDriftPage(engine, sourceId, slug, 'database', assessmentAt, { fileGone: true, ...(opts.adoptSlugPath ? { adoptGoneOrigin: true } : {}) });
   if (page.preview.preconditions.revision !== now.ghost.revision || page.preview.preconditions.relative_path.split(sep).join('/') !== now.ghost.path) {
     throw opError('source_changed', 'The page or its canonical path changed during the preview.', `Nothing was written. Preview ${slug} in '${sourceId}' again.`);
   }
-  return { page, detail: `recreates its missing file ${now.ghost.path} from the page` };
+  return { page, detail: `recreates its missing file ${now.ghost.path} from the page${page.adopt_slug_path ? ' (slug path adopted: no recorded origin)' : ''}` };
 }
 
 /**
@@ -686,7 +696,8 @@ export const fileDriftRepair: RepairHandler = {
     const skip = [...new Set(opts.skip ?? [])].sort();
     const selection = digest({ prefer: opts.prefer, slugs: opts.slugs ?? [], requests: opts.requests ?? [], all: opts.allDrifted === true, class: opts.driftClass ?? null,
       ...(opts.since ? { since: opts.since } : {}), ...(only.length ? { only } : {}), ...(skip.length ? { skip } : {}),
-      ...(opts.held ? { held: true, side: opts.side ?? null, state: opts.state ?? null } : {}), ...(opts.cursor ? { cursor: opts.cursor } : {}) });
+      ...(opts.held ? { held: true, side: opts.side ?? null, state: opts.state ?? null } : {}), ...(opts.cursor ? { cursor: opts.cursor } : {}),
+      ...(opts.adoptSlugPath !== undefined ? { adopt: opts.adoptSlugPath } : {}) });
     if (opts.apply) {
       if (!opts.expect) throw new OperationError('invalid_params', 'gbrain repair file-drift --apply applies only the set a preview printed.',
         `Preview first: ${command} — then run the apply command it prints with --expect <preview-hash>.`, 'docs/guides/repair.md#explicit-only-repair-kinds');

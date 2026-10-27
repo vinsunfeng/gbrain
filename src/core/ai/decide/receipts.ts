@@ -6,8 +6,8 @@
  */
 import type { BrainEngine } from '../../engine.ts';
 import { hmacRef, receiptSalt, recordReceipts, type ReceiptRow } from './store.ts';
-import type { SlotPolicy } from './policy.ts';
 import { thresholdValue, type DecideLane, type DecidePartial, type DecideQuestion, type DecideResult, type DecideSlot, type EvidenceItem } from './types.ts';
+import type { SlotPolicy } from './policy.ts';
 
 export interface ReceiptInput {
   slot: DecideSlot;
@@ -40,7 +40,8 @@ export async function buildReceiptRows(engine: BrainEngine, input: ReceiptInput)
   const salt = await receiptSalt(engine);
   const stateHash = hmacRef(salt, JSON.stringify(Object.entries(input.state).map(([k, v]) => [k, v.text])));
   const r = input.result;
-  const perQuestionTokens = r && input.questions.length > 0 ? Math.round(r.usage.input_tokens / input.questions.length) : null;
+  const tokenSource = r?.usage.input_tokens ?? input.partial?.input_tokens;
+  const perQuestionTokens = tokenSource !== undefined && input.questions.length > 0 ? Math.round(tokenSource / input.questions.length) : null;
   return input.questions.map((q) => {
     const answer = r ? r.answers[q.id] ?? r.fallback?.answers[q.id] : input.partial?.answers[q.id];
     const subject = input.subjects?.[q.id];

@@ -15,7 +15,7 @@ import { isValidSourceId } from '../source-id.ts';
 import { discoverGitRoot } from '../sync-git.ts';
 import type { MinionJob } from './types.ts';
 
-export const REMOTE_JOB_NAMES = ['sync', 'import', 'lint', 'lint-fix'] as const;
+export const REMOTE_JOB_NAMES = ['sync', 'import', 'lint', 'lint-fix', 'embed-pages'] as const;
 export type RemoteJobName = typeof REMOTE_JOB_NAMES[number];
 export type SubmissionAuthority = { version: 1; kind: 'application' } | RemoteJobAuthority | RemoteAgentAuthority;
 export interface RemoteAgentAuthority {
@@ -177,10 +177,22 @@ export async function prepareRemoteJob(
     'This connection is slug-bound (or its grant projection is degraded), so it cannot queue whole-source jobs. Use page writes, or ask the brain host operator for an unrestricted source grant.');
   const raw = input === undefined ? {} : record(input);
   if (!raw) deny('job data must be an object', 'Send data as a JSON object (for sync, {"noPull": true}), or omit it.');
-  const allowed = name === 'sync' ? ['pull', 'noPull'] : [];
+  const allowed = name === 'sync' ? ['pull', 'noPull'] : name === 'embed-pages' ? ['slugs'] : [];
   for (const key of Object.keys(raw)) if (!allowed.includes(key)) deny('unsupported remote job parameter', `Remove ${key}; remote ${name} accepts ${allowed.length ? allowed.join(' or ') : 'no data fields'}.`);
-  for (const key of allowed) if (raw[key] !== undefined && typeof raw[key] !== 'boolean') deny(`${key} must be a boolean`, `Send ${key} as true or false.`);
+  for (const key of allowed.filter(key => key !== 'slugs')) if (raw[key] !== undefined && typeof raw[key] !== 'boolean') deny(`${key} must be a boolean`, `Send ${key} as true or false.`);
   if (raw.pull !== undefined && raw.noPull !== undefined) deny('supply only one of pull and noPull', 'Send pull or noPull, not both.');
+  if (name === 'embed-pages') {
+    if (!Array.isArray(raw.slugs) || raw.slugs.length !== 1 ||
+        typeof raw.slugs[0] !== 'string' || !/^sop-case-evidence-[A-Za-z0-9-]+$/.test(raw.slugs[0])) {
+      deny('embed-pages requires exactly one controlled SOP slug',
+        'Send {"slugs":["sop-case-evidence-<id>"]}; no wildcard, whole-source or multiple-page targets are accepted.');
+    }
+    const page = await ctx.engine.getPage(raw.slugs[0], { sourceId });
+    if (!page || page.source_id !== sourceId || page.deleted_at != null) {
+      deny('embed-pages target must exist in the authenticated source',
+        `Read the exact SOP page in source ${sourceId} before submitting its single-page embedding job.`);
+    }
+  }
   const boundary = await sourceBoundary(ctx.engine, sourceId, name as RemoteJobName);
   const wholeWorktree = boundary.canonicalRoot === boundary.worktreeRoot;
   const pull = raw.pull ?? (raw.noPull !== undefined ? !raw.noPull : wholeWorktree);
@@ -188,6 +200,7 @@ export async function prepareRemoteJob(
     `Source ${sourceId} sits inside a larger Git working tree, so it cannot pull. Submit sync with {"noPull": true}.`);
   const data: Record<string, unknown> = name === 'sync'
     ? { repoPath: boundary.canonicalRoot, sourceId, noPull: !pull, noEmbed: true, noExtract: true, auto_embed_backfill: false }
+    : name === 'embed-pages' ? { slugs: [...raw.slugs as string[]], sourceId }
     : { dir: boundary.canonicalRoot, sourceId, ...(name === 'import' ? { noEmbed: true } : {}) };
   const authority: RemoteJobAuthority = {
     version: 1, kind: 'remote_generic', principal: { ...principal },

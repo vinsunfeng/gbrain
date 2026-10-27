@@ -278,6 +278,22 @@ export interface DecideTouchpoint {
   /** Moving aliases accepted with a doctor warning; the response names the version that answered. */
   aliases: string[];
   path: string;
+  /**
+   * UDKB-251: self-hosted SystemOne endpoints (Ollama decision models) speak
+   * the same wire as the hosted typesafe decide touchpoint. Present = the
+   * `sys:<recipe-id>:<model>` provider lane accepts this recipe (the hosted
+   * 'typesafe' recipe deliberately omits it and stays on its own lane).
+   */
+  wire_format?: 'typesafe-systemone';
+  /**
+   * UDKB-251 (paid #12324 A4): native per-provider candidate capacity. When
+   * the decide provider is this recipe's sys: lane, the S3/S5 stage judges
+   * only the top max_candidates of the pool; the unjudged tail is KEPT in
+   * place but NOT evaluated (an explicit coverage gap, never a safety PASS —
+   * receipts carry only the judged subset). Absent = the stock
+   * EVIDENCE_MAX_CANDIDATES design cap applies.
+   */
+  max_candidates?: number;
   max_payload_bytes: number;
   /** Per-request limits: state + all questions, and state + the longest question. */
   max_request_tokens: number;

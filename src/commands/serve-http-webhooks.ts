@@ -736,7 +736,7 @@ export interface PushAnswerSink { status(code: number): { json(body: unknown): u
 export async function submitGitHubPush(engine: BrainEngine, sourceId: string, after: unknown, res: PushAnswerSink): Promise<void> {
   const wantedHead = typeof after === 'string' && PUSHED_SHA.test(after) && !/^0+$/.test(after) ? after : null;
   const { recordTriggerMarker } = await import('../core/notifier/nudge.ts');
-  const recorded = await recordTriggerMarker(engine, { sourceId, intent: 'pull', wantedHead, requestedBy: 'webhook' });
+  const recorded = await recordTriggerMarker(engine, { sourceId, intent: undefined, wantedHead, requestedBy: 'webhook' });
   if (!recorded) { res.status(404).json({ error: 'unknown_source', source_id: sourceId }); return; }
   const { marker, managed } = recorded;
   const base = { source_id: sourceId, wanted_head: marker.wanted_head, marker_generation: marker.generation };

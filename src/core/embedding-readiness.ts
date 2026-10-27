@@ -26,7 +26,9 @@ export async function countArchivedEmbeddingWork(engine: BrainEngine, opts: { so
   return row.n;
 }
 
-type ProjectionScope = { sourceId?: string; existingChunksOnly?: boolean; activeSourcesOnly?: boolean; stale?: { signature?: string; includeNullSignature?: boolean } };
+type ProjectionScope = { sourceId?: string; existingChunksOnly?: boolean; activeSourcesOnly?: boolean; stale?: { signature?: string; includeNullSignature?: boolean };
+  /** UDKB-266 R1 (reviewer 13686): hard slug fence — when given, ONLY these pages are candidates (TOCTOU-proof scope: the set is bound inside every WHERE this builder feeds). */
+  onlySlugs?: readonly string[]; };
 
 /** The pages still waiting for a text projection under `opts`, as one WHERE clause over `pages p JOIN sources s`. */
 async function pendingProjectionWhere(engine: BrainEngine, opts: ProjectionScope): Promise<{ where: string; params: unknown[] }> {
@@ -39,12 +41,23 @@ async function pendingProjectionWhere(engine: BrainEngine, opts: ProjectionScope
       c.${column} IS NULL OR c.embedded_text_hash <> md5(c.chunk_text)
       OR ($3::text IS NOT NULL AND (p.embedding_signature <> $3 OR ($4::boolean AND p.embedding_signature IS NULL))))))`;
   }
+  // UDKB-266 (root 13660): a STAMPED-but-CHUNKLESS page (seal stamped it, chunks were
+  // later deleted — e.g. a fact withdrawal followed by an untimely seal) is also
+  // pending: the stamp alone never proves a projection exists. Admit it only when
+  // it has a non-empty body (an empty body legitimately yields zero chunks and
+  // must not be rebuilt in a loop) and it is not segmented / embed-skip.
   const where = `p.deleted_at IS NULL
     AND NOT (COALESCE(p.frontmatter,'{}'::jsonb) ? 'embed_skip')
-    AND p.text_projection_revision IS DISTINCT FROM p.knowledge_revision
+    AND ${QUARANTINE_FILTER_FRAGMENT}
+    AND (p.text_projection_revision IS DISTINCT FROM p.knowledge_revision
+         OR (NOT $2::boolean AND p.body_storage <> 'segmented'
+             AND octet_length(p.compiled_truth) > 0
+             AND NOT EXISTS(SELECT 1 FROM content_chunks c WHERE c.page_id=p.id)))
     AND ($1::text IS NULL OR p.source_id=$1)
     ${opts.activeSourcesOnly ? 'AND NOT s.archived' : ''}
     AND (NOT $2::boolean OR ${SEGMENTED_BODY} OR EXISTS(SELECT 1 FROM content_chunks c WHERE c.page_id=p.id)) ${eligible}`;
+  // UDKB-266 R1: the slug fence is appended with a FRESH $n so every prior binding keeps its number.
+  if (opts.onlySlugs) { params.push([...opts.onlySlugs]); return { where: `${where} AND p.slug=ANY($${params.length}::text[])`, params }; }
   return { where, params };
 }
 
@@ -80,7 +93,7 @@ export async function reportBlockedProjections(engine: BrainEngine, opts: Projec
   return new Set(pages.map(page => `${page.source_id}::${page.slug}`));
 }
 
-export async function prepareEmbeddingProjections(engine: BrainEngine, opts: { sourceId?: string; limit?: number; repair?: boolean; existingChunksOnly?: boolean; activeSourcesOnly?: boolean; stale?: { signature?: string; includeNullSignature?: boolean }; signal?: AbortSignal; deadline?: number; assertOwned?: (tx?: BrainEngine) => Promise<void> } = {}) {
+export async function prepareEmbeddingProjections(engine: BrainEngine, opts: { sourceId?: string; limit?: number; repair?: boolean; existingChunksOnly?: boolean; activeSourcesOnly?: boolean; stale?: { signature?: string; includeNullSignature?: boolean }; signal?: AbortSignal; deadline?: number; assertOwned?: (tx?: BrainEngine) => Promise<void>; onlySlugs?: readonly string[] } = {}) {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 100));
   const { where, params } = await pendingProjectionWhere(engine, opts);
   const countBlocked = async () => {
@@ -107,7 +120,20 @@ export async function prepareEmbeddingProjections(engine: BrainEngine, opts: { s
       if (opts.signal?.aborted || Date.now() >= (opts.deadline ?? Infinity)) break;
       await opts.assertOwned?.();
       try {
-        if (await readProjectionSnapshot(engine, row.slug, row.source_id)) continue;
+        // UDKB-266 (root 13660): a stamped-but-chunkless page is NOT a healthy
+        // projection. The snapshot reader gates only on tpr==kr (it never checks
+        // chunk presence), so a seal that stamped a page whose chunks were later
+        // deleted (e.g. a fact withdrawal followed by an untimely seal) would be
+        // skipped here forever. Require chunks for non-segmented pages before
+        // treating the projection as done; segmented pages are checked below.
+        const alreadyProjected = await readProjectionSnapshot(engine, row.slug, row.source_id);
+        if (alreadyProjected) {
+          if (alreadyProjected.snapshot.page.body_storage !== 'segmented') {
+            const [chunked] = await engine.executeRaw(`SELECT 1 FROM content_chunks WHERE page_id=$1 LIMIT 1`, [row.id]);
+            if (!chunked) { /* stamped but chunkless: fall through to rebuild */ }
+            else continue;
+          } else continue;
+        }
         const [segmented] = await engine.executeRaw(`SELECT 1 FROM pages WHERE id=$1 AND body_storage='segmented'`, [row.id]);
         if (segmented) {
           if ((await buildSegmentedProjection(engine, { sourceId: row.source_id, slug: row.slug })).sealed) rebuilt++;

@@ -152,7 +152,9 @@ export async function prepareReconcileMutation(engine: BrainEngine, row: WriteRe
       { fix: receiptFix(row) });
   }
   const adopt = reconcileReadOptions(artifact);
-  const state = await readReconcileState(engine, row.source_id, row.slug, artifact.preconditions.assessment_at, adopt);
+  const state = await readReconcileState(engine, row.source_id, row.slug, artifact.preconditions.assessment_at,
+    { ...adopt, admitMissingOrigin: artifact.preconditions.admitted_missing_origin === true,
+      ...(((row.intent as any)?.preview?.preconditions?.admitted_prior_witness) ? { exemptExactWitness: JSON.parse((row.intent as any).preview.preconditions.admitted_prior_witness) } : {}), exemptOwnRowId: row.id });
   assertReconcilePins(artifact.preconditions, state.pins);
   assertAutoDecisions(artifact.auto_decisions ?? [], state.file, reconcileCanonical(state.snapshot.page, state.snapshot.tags), artifact.decisions);
   const prepared = await prepareReconcileResult(engine, state, artifact.decisions);
@@ -172,7 +174,9 @@ export async function prepareReconcileMutation(engine: BrainEngine, row: WriteRe
     validate: async tx => {
       await authorizeStoredRequest(tx, row, true);
       await assertKeepDbAdmission(tx, row);
-      assertReconcilePins(artifact.preconditions, (await readReconcileState(tx, row.source_id, row.slug, artifact.preconditions.assessment_at, adopt)).pins);
+      assertReconcilePins(artifact.preconditions, (await readReconcileState(tx, row.source_id, row.slug, artifact.preconditions.assessment_at,
+      { ...adopt, admitMissingOrigin: artifact.preconditions.admitted_missing_origin === true,
+        ...(((row.intent as any)?.preview?.preconditions?.admitted_prior_witness) ? { exemptExactWitness: JSON.parse((row.intent as any).preview.preconditions.admitted_prior_witness) } : {}), exemptOwnRowId: row.id })).pins);
       verifyReconcileBackup(reference, artifact);
       await ready.validate(tx);
     },

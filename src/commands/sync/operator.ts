@@ -138,6 +138,12 @@ export function syncOperatorVerb(args: readonly string[]): 'status' | 'unblock' 
 
 /** `runSyncInner`'s operator route: `sync --status` prints one hint, then runs exactly `sync status`. */
 export async function runSyncOperator(engine: BrainEngine, verb: 'status' | 'unblock', args: string[]): Promise<void> {
+  // UDKB-266 (root 13539): attribute the operator's bounded statements (ALS).
+  const { withStatementOrigin } = await import('../../core/postgres-engine/statement-origin.ts');
+  return withStatementOrigin(`sync-operator:${verb}`, () => runSyncOperatorInner(engine, verb, args));
+}
+
+async function runSyncOperatorInner(engine: BrainEngine, verb: 'status' | 'unblock', args: string[]): Promise<void> {
   if (args[0] === verb) return verb === 'status' ? runSyncStatus(engine, args.slice(1)) : runSyncUnblock(engine, args.slice(1));
   process.stderr.write('[gbrain] sync --status is the status read, the same as gbrain sync status (it never syncs).\n');
   return runSyncStatus(engine, args.filter(a => a !== '--status'));

@@ -54,6 +54,8 @@ export interface BeliefChanges {
   truncated: boolean;
   /** The source has no ledger coverage at all. */
   not_recorded?: true;
+  /** UDKB-279 (15420 #3): the scoped interval's glob when coverage is bounded. */
+  coverage_scope?: string | null;
 }
 export interface BeliefChangesQuery {
   sourceId: string; since: string; until: string; remote: boolean; entities?: readonly string[]; limit?: number;
@@ -175,6 +177,10 @@ export async function beliefChanges(engine: BrainEngine, q: BeliefChangesQuery):
   const out: BeliefChanges = { source_id: q.sourceId, since: iso(q.since), until: iso(q.until), coverage_from: null, changes: [], truncated: false };
   const coverage = await coverageAt(engine, q.sourceId, q.until);
   if (!coverage.ok && coverage.code === 'coverage_from' && coverage.from == null) return { ...out, not_recorded: true };
+  // UDKB-279 (15420 #3): surface a scoped interval's bounded coverage so a
+  // slug-glob baseline is never read as source-level completeness; changes
+  // outside the glob's subjects are not claimed by this net-diff.
+  if (coverage.ok && coverage.scope) out.coverage_scope = coverage.scope;
   const startCov = await coverageAt(engine, q.sourceId, q.since);
   if (!startCov.ok && startCov.code === 'coverage_from') out.coverage_from = startCov.from;
   const read = await readAll(engine, { sourceId: q.sourceId, remote: q.remote, takesHolders: q.takesHolders, recordedAfter: out.since, recordedUntil: out.until });

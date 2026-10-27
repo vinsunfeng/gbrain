@@ -73,6 +73,12 @@ const extract_facts: Operation = {
     valid_from: { type: 'string', description: '#4206: ISO 8601 event time for the extracted facts — use when the turn is historical (importing an old transcript) so facts do not get stamped with import time. Fallback only: a date the extractor derives from the turn itself wins. Default: now().' },
     source_slug: { type: 'string', description: "#4206: slug of the page/transcript this turn came from (e.g. 'meetings/2026-04-03'). Written to facts.context so recall/context_pack/delta consumers see the provenance." },
     visibility: { type: 'string', description: 'Default visibility for extracted facts. private (default) | world.' },
+    continue_completion: { type: 'object', description: 'UDKB-237 F2: attribute an ALREADY-committed managed-facts batch (whose rows predate job binding) to THIS run instead of extracting. Requires job_binding. The original completion is re-verified (entity+complete committed, digests, fact ids, DB rows) at attribution time; history rows are never rewritten and no extraction runs.', properties: {
+      completion_request_id: { type: 'string', description: 'The original completion request id (receipt of the prior extract).' },
+      expected_input_digest: { type: 'string', description: 'The original batch input digest (64-hex) — pins the attributed content.' },
+      expected_fact_ids: { type: 'array', items: { type: 'number' }, description: 'The original outcome fact ids — re-verified row-level.' },
+    } },
+    job_binding: { type: 'string', description: 'UDKB-181: dispatching scheduler run id. Persisted with the durable write request; the response job_binding verdict verifies this exact id against the stored intent and requires committed state.' },
   },
   mutating: true,
   scope: 'write',
@@ -137,6 +143,36 @@ const extract_facts: Operation = {
       visibility = ctx.remote !== false && !origin ? 'private' : tightenToPage(visibility, origin?.page);
     }
 
+    // UDKB-237 F2: append-only completion attribution — no extraction path is
+    // reachable from this branch (zero LLM by construction); the original
+    // completion is re-verified inside the single admission transaction.
+    if (p.continue_completion !== undefined && p.continue_completion !== null) {
+      // §54: mirror the pipeline's request_id fallback — the continuation
+      // branch runs BEFORE runFactsPipeline, so an omitted request_id must
+      // not bind undefined into the managed session.
+      if (typeof p.request_id !== 'string') p.request_id = randomUUID();
+      const cc = p.continue_completion as { completion_request_id: string; expected_input_digest: string; expected_fact_ids: number[] };
+      const { prepareManagedFactsSession, attributeManagedCompletion } = await import('../persistence/facts-maintenance.ts');
+      const session = await prepareManagedFactsSession(
+        { engine: ctx.engine, sourceId: ctx.sourceId ?? 'default', operationContext: ctx,
+          sessionId: typeof p.session_id === 'string' ? p.session_id : null,
+          source: 'mcp:extract_facts', requestIntent: { ...p, request_id: undefined } },
+        { turnText: p.turn_text as string });
+      if (!session) throw opError('permission_denied', 'Completion attribution requires the managed persistence chain.',
+        'extract_facts continue_completion needs the managed facts session; nothing was attributed.');
+      const out = await attributeManagedCompletion(ctx.engine, session, {
+        completionRequestId: cc.completion_request_id,
+        expectedInputDigest: cc.expected_input_digest,
+        expectedFactIds: cc.expected_fact_ids,
+      });
+      return {
+        inserted: out.inserted, duplicate: out.duplicate, superseded: out.superseded,
+        fact_ids: out.fact_ids,
+        ...(out.write_requests ? { write_requests: out.write_requests } : {}),
+        ...(out.job_binding ? { job_binding: out.job_binding } : {}),
+        attribution: 'continuation',
+      };
+    }
     const r = await runFactsPipeline(p.turn_text as string, {
       engine: ctx.engine,
       operationContext: ctx,
@@ -204,6 +240,11 @@ const extract_facts: Operation = {
       ...(r.refused?.length ? { refused: r.refused } : {}),
       ...(r.would_dedup_same_page ? { would_dedup_same_page: r.would_dedup_same_page } : {}),
       ...hintAccounting,
+      // UDKB-181: binding verdict propagated from the pipeline's actual
+      // derivation (ManagedFactsResult.job_binding — derived in
+      // collectManagedFacts from WriteRequest.intent.jobBinding identity match
+      // AND committed state). Absent when caller did not send job_binding.
+      ...((r as { job_binding?: string }).job_binding ? { job_binding: (r as { job_binding?: string }).job_binding } : {}),
     };
   },
 };
@@ -597,6 +638,11 @@ const recall: Operation = {
         valid_until: r.valid_until?.toISOString() ?? null,
         expired_at: r.expired_at?.toISOString() ?? null,
         superseded_by: r.superseded_by,
+      // UDKB-237 (root 2026-10-10): `complete` for the fact arms — the
+      // UDKB-242 REMOVE: the 237-r21 project `complete` field is NOT ported —
+      // D01/241 removed the caller dependency (recall completeness is not a
+      // native promise; total = delivered count). Zero production consumers
+      // remain (check_recall_complete has no callers outside tests).
         consolidated_at: r.consolidated_at?.toISOString() ?? null,
         consolidated_into: r.consolidated_into,
         source: r.source,
@@ -617,8 +663,8 @@ const recall: Operation = {
       })), f => f.id)),
       total: packedFacts.length,
       facts_order: ranking ? 'relevance' : 'newest',
-      ...(ranking?.degraded ? { facts_degraded: ranking.degraded } : {}),
       ...(ranking?.calibration ? { facts_calibration: ranking.calibration } : {}),
+      ...(ranking?.degraded ? { facts_degraded: ranking.degraded } : {}),
       ...(ambiguousEntity ? { ambiguous_entity: { candidates: ambiguousEntity, suggestion: AMBIGUOUS_ENTITY_SUGGESTION } } : {}),
       ...(pending_consolidation_count !== undefined ? { pending_consolidation_count } : {}),
       // MEMORY_VERBS v1 envelope (G1B superset — additive on every response).
@@ -1070,8 +1116,8 @@ const delta: Operation = {
         since: now, pages: [], facts: [], threads: [], text: '', has_more: false,
         next_cursor: { since: now, slug: '', cursor: cur.encodeDeltaCursor(first) },
         ...(wrote.ok ? {} : { degraded_reason: 'session_state' }),
-        ...(budgetTokens !== null ? { budget_tokens: budgetTokens, budget_used: 0, dropped_count: 0 } : {}),
         ...(p.beliefs === true ? { beliefs: { source_id: sourceId, since: now, until: now, coverage_from: null, changes: [], truncated: false } } : {}),
+        ...(budgetTokens !== null ? { budget_tokens: budgetTokens, budget_used: 0, dropped_count: 0 } : {}),
       };
     }
 
@@ -1102,8 +1148,8 @@ const delta: Operation = {
     const threads = view.threads;
     let droppedCount: number | undefined;
     let factsDropped = 0;
-    let itemBudget = 0;
     let beliefBudget = 0;
+    let itemBudget = 0;
     const fetchedPages = pages.length;
     const fetchedFacts = facts.length;
     if (budgetTokens !== null) {
@@ -1117,8 +1163,8 @@ const delta: Operation = {
       pages = pagePack.items;
       const remaining = itemBudget - pagePack.meta.used;
       const factPack = remaining > 0 ? packToBudget(facts, (f) => lineCost(renderFactLine(f)), remaining) : dropAll(facts);
-      facts = factPack.items;
       beliefBudget = remaining - factPack.meta.used;
+      facts = factPack.items;
       droppedCount = pagePack.meta.dropped + factPack.meta.dropped;
       factsDropped = factPack.meta.dropped;
     }
