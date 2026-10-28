@@ -106,6 +106,23 @@ async function timeoutFor(site: string, opts: { dbValue?: string | null; fileVal
   return timeoutsSet(recorded);
 }
 
+describe('CJK transaction resource settings', () => {
+  for (const bounded of [false, true]) {
+    test(`CJK ${bounded ? 'bounded' : 'strict'} resource settings reach the native scoped transaction`, async () => {
+      const { engine, recorded } = await recordingEngine({});
+      await engine.searchKeyword('证书 ssl', { sourceId: 'allowed-source',
+        ...(bounded ? { cjkKeyword: { deadlineMs: 2000 } } : {}) });
+      const settings = recorded.filter(({ sql }) => sql.startsWith('SELECT set_config('));
+      const resource = settings.find(({ sql }) => sql.includes("'work_mem'"));
+      expect(resource).toBeDefined();
+      expect(resource!.sql).toContain("'max_parallel_workers_per_gather'");
+      expect(resource!.params).toEqual(['8000ms', '32MB', '4']);
+      expect(timeoutsSet(recorded)[0]).toBe('8000ms');
+      expect(recorded.some(({ sql, params }) => sql.includes('p.source_id =') && params.includes('allowed-source'))).toBe(true);
+    });
+  }
+});
+
 describe('search.keyword_statement_timeout_ms: the resolver', () => {
   test('default, range and precedence', () => {
     expect(resolveKeywordStatementTimeoutMs(undefined, undefined)).toBe(KEYWORD_STATEMENT_TIMEOUT_DEFAULT_MS);

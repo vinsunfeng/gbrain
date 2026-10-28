@@ -1404,7 +1404,7 @@ export class PostgresEngine implements BrainEngine {
             runUnsafe: (conn, sql, params, opts) => this.runUnsafe(conn, sql, params, opts),
             gauge: this.checkoutGauge,
           })));
-        }, { alwaysTransaction: true, jitOff: true, settings: { statement_timeout: statementTimeout } }),
+        }, { alwaysTransaction: true, jitOff: true, settings: { statement_timeout: statementTimeout, ...KEYWORD_STATEMENT_SETTINGS } }),
       query,
       ctx,
     );

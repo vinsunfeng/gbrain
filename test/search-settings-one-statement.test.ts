@@ -148,10 +148,10 @@ describe('PostgresEngine.searchKeyword: statements per search transaction', () =
     const [strict, relaxed] = transactions.map(statements => statements.map(s => s.sql.trim().split('\n')[0]!.slice(0, 60)));
     expect(strict).toEqual(["SELECT set_config('jit', $1, true), set_config('statement_ti", 'WITH ranked_chunks AS (']);
     expect(relaxed).toEqual(["SELECT set_config('jit', $1, true), set_config('statement_ti", 'WITH ranked_chunks AS (']);
-    expect(transactions[0]![0]!.sql).toBe("SELECT set_config('jit', $1, true), set_config('statement_timeout', $2, true), set_config('work_mem', $3, true)");
-    expect(transactions[0]![0]!.params).toEqual(['off', '8000ms', '32MB']);
-    expect(transactions[1]![0]!.sql).toBe("SELECT set_config('jit', $1, true), set_config('statement_timeout', $2, true), set_config('enable_seqscan', $3, true), set_config('work_mem', $4, true)");
-    expect(transactions[1]![0]!.params).toEqual(['off', '8000ms', 'off', '32MB']);
+    expect(transactions[0]![0]!.sql).toBe("SELECT set_config('jit', $1, true), set_config('statement_timeout', $2, true), set_config('work_mem', $3, true), set_config('max_parallel_workers_per_gather', $4, true)");
+    expect(transactions[0]![0]!.params).toEqual(['off', '8000ms', '32MB', '4']);
+    expect(transactions[1]![0]!.sql).toBe("SELECT set_config('jit', $1, true), set_config('statement_timeout', $2, true), set_config('enable_seqscan', $3, true), set_config('work_mem', $4, true), set_config('max_parallel_workers_per_gather', $5, true)");
+    expect(transactions[1]![0]!.params).toEqual(['off', '8000ms', 'off', '32MB', '4']);
   });
 
   test('GBRA-156: every search read transaction sends its settings and its read behind BEGIN, before BEGIN\'s answer', async () => {
