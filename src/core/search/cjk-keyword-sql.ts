@@ -143,14 +143,22 @@ export function buildCJKKeywordSql(query: string, ctx: CjkKeywordCtx, variant: C
     const hits = terms.map((term, i) => {
       const { whereLikeClause: predicate } = likeClauses([term], [likeParamIndices[i]!], false);
       return `SELECT cc.id AS chunk_id, ${i + 1} AS term_index FROM content_chunks cc
-        WHERE ${predicate}${dedup ? " AND cc.modality = 'text'" : ''}`;
+        JOIN pages p ON p.id = cc.page_id JOIN sources s ON s.id = p.source_id
+        WHERE ${predicate} ${detailFilter}${extraFilter} ${hardExcludeClause} ${visibilityClause}
+          ${dedup ? "AND cc.modality = 'text'" : ''}`;
     });
     ctePrefix = `cjk_term_hits AS MATERIALIZED (${hits.join(' UNION ALL ')}),
       cjk_matches AS MATERIALIZED (
         SELECT chunk_id, count(*)::int AS matched_count, array_agg(term_index) AS term_indices
         FROM cjk_term_hits GROUP BY chunk_id
+      ), cjk_rankable AS MATERIALIZED (
+        SELECT * FROM cjk_matches ORDER BY matched_count DESC
+        FETCH FIRST ${dedup ? `$${innerLimitIndex}` : `($${limitIndex}::bigint + $${offsetIndex}::bigint)`} ROWS WITH TIES
       ), `;
-    fromClause = 'cjk_matches matched JOIN content_chunks cc ON cc.id = matched.chunk_id';
+    // Every eligible candidate was counted. All ties on the original first
+    // sort key remain for TF scoring; a lower key cannot enter the original
+    // top N. This only delays TF, with no new candidate bound or parameter.
+    fromClause = 'cjk_rankable matched JOIN content_chunks cc ON cc.id = matched.chunk_id';
     whereLikeClause = 'true';
     matchedExpr = 'matched.matched_count';
   }

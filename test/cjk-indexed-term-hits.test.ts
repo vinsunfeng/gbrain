@@ -71,6 +71,38 @@ describe('complete indexed CJK OR term hits preserve the native contract',()=>{
     }
     expect(buildCJKKeywordSql('wildcard csr',context(),{match:'any'})!.sql).not.toContain('cjk_term_hits');
   });
+  test('late TF retains the complete boundary tie group, strong low-count TF and boosted sources',async()=>{
+    // More equal first-sort keys than the original pool: keeping just N
+    // arbitrary ties would lose the last, highest-TF rows and change output.
+    for(let i=100;i<150;i++) {
+      await db.query(`INSERT INTO pages VALUES($1,$2,$3,'note',$4,'2026-01-10','fixture','2026-01-11','2026-01-01','{"visible":true}')`,
+        [i,`ties/${i}`,`tie ${i}`,i%2?'a':'b']);
+      await db.query(`INSERT INTO content_chunks VALUES($1,$2,0,$3,'compiled_truth','text','ts','method')`,
+        [i*10,i,('wildcard csr '+i+' ').repeat(i-99)]);
+    }
+    for(const dedup of [true,false]) {
+      const {rows}=await equal('wildcard csr',context({dedup,limit:4,offset:2,innerLimit:9}));
+      expect(rows.length).toBe(4);
+    }
+  });
+
+  test('the complete intermediate hit relation itself respects the caller scope and filters',async()=>{
+    const ctx=context({detailFilter:" AND cc.chunk_source='compiled_truth'",opts:{sourceId:'a',type:'note',
+      exclude_slugs:['page/1'],language:'ts',symbolKind:'method',afterDate:'2026-01-09',beforeDate:'2026-01-11'}});
+    const built=buildCJKKeywordSql('wildcard csr ssl',{...ctx,indexedTermMatches:true},{match:'any'})!;
+    // Keep the typed ranked CTE to bind every parameter, but inspect all hits
+    // before the final filter/limit can hide any outside-scope candidate.
+    const inspect=built.sql.replace(/SELECT \* FROM best_per_page[\s\S]*$/, `
+      SELECT count(*)::int AS hits, count(*) FILTER(WHERE
+        p.source_id <> 'a' OR p.type <> 'note' OR p.slug='page/1' OR p.slug LIKE 'blocked/%'
+        OR NOT (p.frontmatter->>'visible')::boolean OR cc.language <> 'ts' OR cc.symbol_type <> 'method'
+        OR cc.chunk_source <> 'compiled_truth' OR cc.modality <> 'text')::int AS outside
+      FROM cjk_term_hits h JOIN content_chunks cc ON cc.id=h.chunk_id JOIN pages p ON p.id=cc.page_id
+      WHERE $9::int>=0 AND $10::int>=0`);
+    const {rows}=await db.query<{hits:number;outside:number}>(inspect,built.params);
+    expect(rows[0]!.hits).toBeGreaterThan(0);expect(rows[0]!.outside).toBe(0);
+  });
+
   test('all matching terms remain in the full hit relation without an added cap',async()=>{
     const {candidate,rows}=await equal('wildcard csr ssl');expect(rows.length).toBeGreaterThan(0);
     expect(candidate.sql.match(/UNION ALL/g)).toHaveLength(2);
