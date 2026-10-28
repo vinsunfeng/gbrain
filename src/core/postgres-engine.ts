@@ -1406,7 +1406,7 @@ export class PostgresEngine implements BrainEngine {
           })));
         }, { alwaysTransaction: true, jitOff: true, settings: { statement_timeout: statementTimeout, ...KEYWORD_STATEMENT_SETTINGS } }),
       query,
-      ctx,
+      { ...ctx, indexedTermMatches: true },
     );
   }
 

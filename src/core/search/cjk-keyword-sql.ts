@@ -38,6 +38,8 @@ export interface CjkKeywordCtx {
   opts: SearchOpts | undefined;
   /** true = page-grain (best chunk per page); false = chunk-grain. */
   dedup: boolean;
+  /** PostgreSQL can reuse its existing trigram index for complete per-term OR hits. */
+  indexedTermMatches?: boolean;
 }
 
 export interface CjkKeywordSql {
@@ -129,10 +131,36 @@ export function buildCJKKeywordSql(query: string, ctx: CjkKeywordCtx, variant: C
     // chunk-visibility-ok: ctx.visibilityClause is buildVisibilityClause(..., { chunkAlias: 'cc' }) (engine searchKeywordCJK)
     fromClause = `unnest($${params.length}::bigint[]) AS cand(id) JOIN content_chunks cc ON cc.id = cand.id`;
   }
-  const { whereLikeClause, matchedExpr } = likeClauses(terms, likeParamIndices, any);
+  let { whereLikeClause, matchedExpr } = likeClauses(terms, likeParamIndices, any);
+  // Keep the strict and capped-retry shapes unchanged. A substring needs at
+  // least three consecutive word characters for pg_trgm to prune its scan.
+  // Each UNION branch is complete (no LIMIT), and one row per term/chunk makes
+  // count(*) exactly the old sum of LIKE/ILIKE booleans, including case rules.
+  const indexedHits = ctx.indexedTermMatches === true && any && !variant.candidateIds
+    && terms.every(term => /[\p{L}\p{N}]{3}/u.test(term));
+  let ctePrefix = '';
+  if (indexedHits) {
+    const hits = terms.map((term, i) => {
+      const { whereLikeClause: predicate } = likeClauses([term], [likeParamIndices[i]!], false);
+      return `SELECT cc.id AS chunk_id, ${i + 1} AS term_index FROM content_chunks cc
+        WHERE ${predicate}${dedup ? " AND cc.modality = 'text'" : ''}`;
+    });
+    ctePrefix = `cjk_term_hits AS MATERIALIZED (${hits.join(' UNION ALL ')}),
+      cjk_matches AS MATERIALIZED (
+        SELECT chunk_id, count(*)::int AS matched_count, array_agg(term_index) AS term_indices
+        FROM cjk_term_hits GROUP BY chunk_id
+      ), `;
+    fromClause = 'cjk_matches matched JOIN content_chunks cc ON cc.id = matched.chunk_id';
+    whereLikeClause = 'true';
+    matchedExpr = 'matched.matched_count';
+  }
 
   const termFreqExpr = rawTermIndices
-    .map(idx => buildCJKOccurrenceCountSql(idx))
+    .map((idx, i) => indexedHits
+      // No caseless substring match implies no case-sensitive REPLACE hit.
+      // Avoid scanning a chunk for every absent term without changing TF.
+      ? `(CASE WHEN ${i + 1} = ANY(matched.term_indices) THEN ${buildCJKOccurrenceCountSql(idx)} ELSE 0::double precision END)`
+      : buildCJKOccurrenceCountSql(idx))
     .join(' + ');
 
   const qRawBonusExpr = terms.length > 1
@@ -154,7 +182,7 @@ export function buildCJKKeywordSql(query: string, ctx: CjkKeywordCtx, variant: C
       * ${sourceFactorCase})
     `;
   const scoreExpr = any ? `(${MATCHED_TERM_WEIGHT} * (${matchedExpr}) + ${tfScoreExpr})` : tfScoreExpr;
-  return assemble({ dedup, fromClause, scoreExpr, orderExpr, whereLikeClause, detailFilter, extraFilter, hardExcludeClause, visibilityClause, innerLimitIndex, limitIndex, offsetIndex, params });
+  return assemble({ ctePrefix, dedup, fromClause, scoreExpr, orderExpr, whereLikeClause, detailFilter, extraFilter, hardExcludeClause, visibilityClause, innerLimitIndex, limitIndex, offsetIndex, params });
 }
 
 /**
@@ -254,13 +282,13 @@ function shapeFilters(opts: SearchOpts | undefined, params: unknown[]): string {
 }
 
 function assemble(a: {
-  dedup: boolean; fromClause: string; scoreExpr: string; orderExpr: string; whereLikeClause: string; detailFilter: string; extraFilter: string;
+  ctePrefix: string; dedup: boolean; fromClause: string; scoreExpr: string; orderExpr: string; whereLikeClause: string; detailFilter: string; extraFilter: string;
   hardExcludeClause: string; visibilityClause: string; innerLimitIndex: number; limitIndex: number; offsetIndex: number; params: unknown[];
 }): CjkKeywordSql {
-  const { dedup, fromClause, scoreExpr, orderExpr, whereLikeClause, detailFilter, extraFilter, hardExcludeClause, visibilityClause, innerLimitIndex, limitIndex, offsetIndex, params } = a;
+  const { ctePrefix, dedup, fromClause, scoreExpr, orderExpr, whereLikeClause, detailFilter, extraFilter, hardExcludeClause, visibilityClause, innerLimitIndex, limitIndex, offsetIndex, params } = a;
   if (dedup) {
     return {
-      sql: `WITH ranked AS (
+      sql: `WITH ${ctePrefix}ranked AS (
            SELECT
              p.slug, p.id as page_id, p.title, p.type, p.source_id,
              p.effective_date, p.effective_date_source,
@@ -289,7 +317,7 @@ function assemble(a: {
     };
   }
   return {
-    sql: `SELECT
+    sql: `${ctePrefix ? `WITH ${ctePrefix.slice(0, -2)} ` : ''}SELECT
            p.slug, p.id as page_id, p.title, p.type, p.source_id,
            p.effective_date, p.effective_date_source,
            CASE WHEN NULLIF(regexp_replace(p.frontmatter->>'message_id', '^[[:space:]]+|[[:space:]]+$', '', 'g'), '') IS NOT NULL

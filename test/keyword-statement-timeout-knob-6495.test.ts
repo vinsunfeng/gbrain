@@ -107,6 +107,17 @@ async function timeoutFor(site: string, opts: { dbValue?: string | null; fileVal
 }
 
 describe('CJK transaction resource settings', () => {
+  test('public Postgres CJK OR consumer enables complete indexed hits in the original scope', async () => {
+    const {engine,recorded}=await recordingEngine({});
+    await engine.searchKeyword('東京会議 wildcard', {sourceId:'allowed-source',orFallback:true});
+    const indexed=recorded.filter(({sql})=>sql.includes('cjk_term_hits AS MATERIALIZED'));
+    expect(indexed).toHaveLength(1);
+    expect(indexed[0]!.sql).toContain('p.source_id =');
+    expect(indexed[0]!.params).toContain('allowed-source');
+    expect(indexed[0]!.params.slice(0,2)).toEqual(['%東京会議%','%wildcard%']);
+    expect(timeoutsSet(recorded).every(value=>value==='8000ms')).toBe(true);
+  });
+
   for (const bounded of [false, true]) {
     test(`CJK ${bounded ? 'bounded' : 'strict'} resource settings reach the native scoped transaction`, async () => {
       const { engine, recorded } = await recordingEngine({});
