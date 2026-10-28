@@ -60,6 +60,21 @@ export interface CjkKeywordVariant {
 /** Bound for the matched-term count inside the OR score, above any realistic per-chunk TF sum. */
 const MATCHED_TERM_WEIGHT = 1000;
 
+/**
+ * Count the same non-overlapping, case-sensitive occurrences as the original
+ * character-length formula without two UTF8 character scans per term.
+ * At <=2^24 bytes both original integer operands fit exactly in real, and
+ * their quotient is an exactly representable integer. Integer byte division
+ * yields that same count for every encoding because REPLACE removes whole
+ * copies of the term. Larger chunks retain the original float rounding.
+ */
+export function buildCJKOccurrenceCountSql(termParamIndex: number): string {
+  const term = `$${termParamIndex}`;
+  return `(CASE WHEN OCTET_LENGTH(cc.chunk_text) <= 16777216 THEN
+    ((OCTET_LENGTH(cc.chunk_text) - OCTET_LENGTH(REPLACE(cc.chunk_text, ${term}, ''))) / NULLIF(OCTET_LENGTH(${term}), 0))::double precision
+    ELSE (LENGTH(cc.chunk_text) - LENGTH(REPLACE(cc.chunk_text, ${term}, ''))) / NULLIF(LENGTH(${term}), 0)::real END)`;
+}
+
 export function buildCJKKeywordSql(query: string, ctx: CjkKeywordCtx, variant: CjkKeywordVariant = {}): CjkKeywordSql | null {
   const { limit, offset, innerLimit, sourceFactorCase, hardExcludeClause, visibilityClause, detailFilter, opts, dedup } = ctx;
   const qRaw = query;
@@ -117,11 +132,11 @@ export function buildCJKKeywordSql(query: string, ctx: CjkKeywordCtx, variant: C
   const { whereLikeClause, matchedExpr } = likeClauses(terms, likeParamIndices, any);
 
   const termFreqExpr = rawTermIndices
-    .map(idx => `((LENGTH(cc.chunk_text) - LENGTH(REPLACE(cc.chunk_text, $${idx}, ''))) / NULLIF(LENGTH($${idx}), 0)::real)`)
+    .map(idx => buildCJKOccurrenceCountSql(idx))
     .join(' + ');
 
   const qRawBonusExpr = terms.length > 1
-    ? ` + ((LENGTH(cc.chunk_text) - LENGTH(REPLACE(cc.chunk_text, $${qRawIndex}, ''))) / NULLIF(LENGTH($${qRawIndex}), 0)::real)`
+    ? ` + ${buildCJKOccurrenceCountSql(qRawIndex)}`
     : '';
 
   const positionExpr = `COALESCE(1.0 / NULLIF(POSITION($${qRawIndex} IN cc.chunk_text), 0)::real, 0.0)`;
