@@ -37,7 +37,15 @@ export const KEYWORD_RANK_CANDIDATES = 50_000;
  * 2M-chunk bench against 1.4 s at 32 MB (128 MB measured the same). The
  * bound keeps the memory this can use per statement small.
  */
-export const KEYWORD_STATEMENT_SETTINGS = { work_mem: '32MB' } as const;
+// UDKB-295 pkg5: parallel gather for keyword-statement scans. The narrowed
+// or-fallback arm's bitmap-heap recheck plus per-row scoring is the measured
+// bottleneck (5-term representative: 8441ms at 2 workers, 4810ms at 4).
+// 2 to 4 stays inside the 8-worker pool and applies only to these statements.
+// Very long query shapes (40+ terms) remain above budget and stay UNKNOWN.
+export const KEYWORD_STATEMENT_SETTINGS = {
+  work_mem: '32MB',
+  max_parallel_workers_per_gather: '4',
+} as const;
 
 /**
  * The display columns of the keyword statement's ranked chunks, joined by key
