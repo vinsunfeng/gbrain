@@ -43,10 +43,28 @@ export async function logServeBehaviorNotice(
     } catch (e) {
       if ((e as NodeJS.ErrnoException)?.code === 'EEXIST') return false;
     }
-    (opts.write ?? (line => process.stderr.write(line)))(`[gbrain serve] notice=${notice.code}: ${notice.why}\n`);
+    writeBoundedNotice(notice.code, notice.why, opts.write ?? (line => process.stderr.write(line)));
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * UDKB-295: bound the one-time disclosure to lines a log pipeline can carry
+ * (Loki rejects lines over 262144B; the 451->473 notice was 516317B and was
+ * dropped). Keep the head inline and point at the full disclosure
+ * (gbrain doctor --only behavior_changes) on a second bounded line. The notice
+ * itself and the doctor path are unchanged.
+ */
+export const SERVE_NOTICE_LINE_CAP = 240_000;
+export function writeBoundedNotice(code: string, why: string, write: (line: string) => void): void {
+  if (why.length > SERVE_NOTICE_LINE_CAP) {
+    const elided = why.length - SERVE_NOTICE_LINE_CAP;
+    write(`[gbrain serve] notice=${code}: ${why.slice(0, SERVE_NOTICE_LINE_CAP)}\n`);
+    write(`[gbrain serve] notice=${code}: elided ${elided} bytes of the one-time disclosure from this log line; full text: gbrain doctor --only behavior_changes\n`);
+  } else {
+    write(`[gbrain serve] notice=${code}: ${why}\n`);
   }
 }
 
