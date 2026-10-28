@@ -59,13 +59,26 @@ export async function logServeBehaviorNotice(
  */
 export const SERVE_NOTICE_LINE_CAP = 240_000;
 export function writeBoundedNotice(code: string, why: string, write: (line: string) => void): void {
-  if (why.length > SERVE_NOTICE_LINE_CAP) {
-    const elided = why.length - SERVE_NOTICE_LINE_CAP;
-    write(`[gbrain serve] notice=${code}: ${why.slice(0, SERVE_NOTICE_LINE_CAP)}\n`);
-    write(`[gbrain serve] notice=${code}: elided ${elided} bytes of the one-time disclosure from this log line; full text: gbrain doctor --only behavior_changes\n`);
-  } else {
-    write(`[gbrain serve] notice=${code}: ${why}\n`);
+  // Byte-safe: the Loki limit is bytes, not UTF-16 units; slice on code-point
+  // boundaries so a multibyte head can never exceed the cap or split a pair.
+  const prefix = `[gbrain serve] notice=${code}: `;
+  const headBudget = SERVE_NOTICE_LINE_CAP - Buffer.byteLength(prefix) - 1;
+  const total = Buffer.byteLength(why);
+  if (total <= headBudget) {
+    write(`${prefix}${why}\n`);
+    return;
   }
+  let bytes = 0, cut = 0;
+  while (cut < why.length) {
+    const cp = why.codePointAt(cut)!;
+    const units = cp > 0xffff ? 2 : 1;
+    const add = Buffer.byteLength(why.slice(cut, cut + units));
+    if (bytes + add > headBudget) break;
+    bytes += add; cut += units;
+  }
+  const elided = total - bytes;
+  write(`${prefix}${why.slice(0, cut)}\n`);
+  write(`[gbrain serve] notice=${code}: elided ${elided} bytes of the one-time disclosure from this log line; full text: gbrain doctor --only behavior_changes\n`);
 }
 
 /** Test seam: forget this process's look. */

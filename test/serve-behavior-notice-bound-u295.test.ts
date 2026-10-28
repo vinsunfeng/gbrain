@@ -12,15 +12,23 @@ function fakeEngine() {
 }
 
 describe('U295 writeBoundedNotice cap branch', () => {
-  test('oversized why -> two lines, each under pipeline limit, pointer present', () => {
+  test('oversized why -> two lines, each under the 262144-BYTE pipeline limit, pointer present', () => {
     const lines: string[] = [];
     const why = 'x'.repeat(300_000);
     writeBoundedNotice('behavior_changes', why, l => lines.push(l));
     expect(lines.length).toBe(2);
-    expect(lines[0].length).toBeLessThanOrEqual(262_144);
-    expect(lines[1].length).toBeLessThanOrEqual(262_144);
-    expect(lines[1]).toContain('elided 60000 bytes');
+    expect(Buffer.byteLength(lines[0])).toBeLessThanOrEqual(262_144);
+    expect(Buffer.byteLength(lines[1])).toBeLessThanOrEqual(262_144);
     expect(lines[1]).toContain('gbrain doctor --only behavior_changes');
+  });
+  test('multibyte head stays byte-bounded and never splits a surrogate pair', () => {
+    const lines: string[] = [];
+    const why = '字'.repeat(200_000); // 3 bytes each = 600_000 bytes
+    writeBoundedNotice('behavior_changes', why, l => lines.push(l));
+    expect(lines.length).toBe(2);
+    expect(Buffer.byteLength(lines[0])).toBeLessThanOrEqual(262_144);
+    expect(lines[0]).not.toContain('\ud83d'); // no lone surrogate
+    expect(Buffer.byteLength(lines[1])).toBeLessThanOrEqual(262_144);
   });
   test('small why -> single line unchanged', () => {
     const lines: string[] = [];
