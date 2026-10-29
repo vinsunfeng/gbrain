@@ -158,6 +158,24 @@ describe('runLexicalArms anchors mode', () => {
     expect(arms.keywordResults).toEqual([]);
     expect(req.degraded.some(d => d.stage === 'keyword_arm_failed')).toBe(true);
   });
+
+  test('a skip-after-timeout keyword arm is stamped skipped_after_timeout, never a wide-OR retry', async () => {
+    const calls: string[] = [];
+    const engine = {
+      searchKeyword: async (q: string) => {
+        calls.push(q);
+        const { KeywordSkippedAfterTimeoutError } = await import('../src/core/postgres-engine/keyword-timeout-cache.ts');
+        throw new KeywordSkippedAfterTimeoutError('skipped after timeout');
+      },
+      searchTitles: async () => [],
+    };
+    const req = stub('型号 X200 错误码 E1042', { lexicalArm: 'anchors' }, engine);
+    const arms = await runLexicalArms(req, 'text');
+    expect(arms.keywordResults).toEqual([]);
+    expect(req.degraded.some(d => d.stage === 'keyword_arm_failed' && d.reason === 'skipped_after_timeout')).toBe(true);
+    // exactly one anchors query — no fallback to the whole question
+    expect(calls).toEqual(['X200 E1042']);
+  });
 });
 
 // ─── 5. hybridSearch + op level (hermetic engine, network disabled) ─────────
