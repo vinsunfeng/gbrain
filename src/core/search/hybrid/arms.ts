@@ -68,7 +68,7 @@ export async function runLexicalArms(req: HybridRequest, earlyModality: Modality
     let keywordAccessError: unknown = null;
     let titleAccessError: unknown = null;
     const [keywordResults, titleResults] = await Promise.all([
-      req.timer.overlap('keyword_arm', engine.searchKeyword(lexicalQuery, { ...searchOpts, keywordTimeoutCache: true }).catch((err: unknown) => {
+      req.timer.overlap('keyword_arm', engine.searchKeyword(lexicalQuery, opts?.useCache === false ? searchOpts : { ...searchOpts, keywordTimeoutCache: true }).catch((err: unknown) => {
         if (isDatetimeInputError(err)) throw err;
         if (isKeywordSkippedAfterTimeout(err)) {
           pushDegraded(degraded, 'keyword_arm_failed', 'skipped_after_timeout');

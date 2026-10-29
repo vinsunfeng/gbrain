@@ -280,7 +280,7 @@ describe('MCP: model-visible counts and paging (content blocks only, no _meta)',
     const res = await mcp(hybrid);
     const body = JSON.parse(res.content[0].text);
     expect(body.code).toBe('search_cursor_requires_keyword');
-    expect(body.message).toBe('search: cursor continues a match: "keyword" listing; this call is hybrid.');
+    expect(body.message).toBe('search: cursor continues a match: "keyword" listing; this call is a ranked top-K (hybrid or semantic) with no next page.');
     expect(body.suggestion).toBe('Send the next object from the previous response unchanged (it carries match: "keyword"). Hybrid rows are a ranked top-K with no next page.');
     const deep = JSON.parse((await mcp({ query: TERM, offset: 10_001 })).content[0].text);
     expect(deep.code).toBe('search_offset_over_cap');

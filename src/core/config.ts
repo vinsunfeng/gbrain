@@ -1331,6 +1331,7 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = [
   'search.cache.ttl_seconds',
   'search.intentWeighting',
   'search.keywordOrFallback',
+  'search.lexical_arm',
   'search.tokenBudget',
   'search.expansion',
   'search.searchLimit',

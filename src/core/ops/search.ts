@@ -537,6 +537,9 @@ async function buildRetrievalResponseMeta(
       ...(m.rerank_gate ? { rerank_gate: m.rerank_gate } : {}),
       ...(m.cosine_rescore ? { cosine_rescore: m.cosine_rescore } : {}),
       ...(m.collapse ? { collapse: m.collapse } : {}),
+      // UDKB-300: the semantic strategy's lexical-arm decision rides the
+      // response meta (N5 observability: anchors + effective lexical query).
+      ...(m.lexical_arm_meta ? { lexical_arm_meta: m.lexical_arm_meta } : {}),
     } : {}),
     ...((m?.degraded !== undefined || degraded.length > 0) ? { degraded } : {}),
     projection_readiness: readiness,
@@ -780,6 +783,15 @@ const search: Operation = {
     const keywordOnly = (await setup(() => ctx.engine.getConfig('search.mcp_keyword_only'))) === 'true';
     const readOpts = { excludePrivate, requireSafeChunks: ctx.remote !== false, ...scope, ...(where ? { where } : {}) };
 
+    // UDKB-300 (N3): the operator's keyword-only opt-out disables the vector
+    // arm entirely (privacy/cost posture) — a semantic call cannot be honored
+    // there and MUST NOT silently fall into the whole-question wide-OR keyword
+    // branch it exists to avoid. Refuse loudly with the escape hatch.
+    if (keywordOnly && paging.match === 'semantic') {
+      throw opError('search_semantic_requires_hybrid',
+        'search: match:"semantic" needs the hybrid pipeline (vector recall), but this brain runs search.mcp_keyword_only — the operator opted out of embedding providers.',
+        'Omit match for the keyword-only behavior, or ask the operator to clear search.mcp_keyword_only.');
+    }
     if (keywordOnly || paging.match === 'keyword') {
       if (types) {
         types = (await setup(() => expandEngineTypeFilters(ctx.engine, { types, ...scope }))).types;

@@ -25,6 +25,7 @@ export const KNOB_DESCRIPTIONS: Record<keyof ModeBundle, string> = {
   cache_ttl_seconds: 'Per-row cache TTL',
   intentWeighting: 'Zero-LLM intent classifier weight adjustments',
   keywordOrFallback: 'Keyword-arm AND→OR zero-recall fallback',
+  lexical_arm: "Lexical-arm input: 'full' (whole question) or 'anchors' (bounded literal anchors only; match:semantic sets this per call)",
   tokenBudget: 'Per-call token-budget cap (undefined = no cap)',
   expansion: 'LLM multi-query expansion: the `query` default when `expand` is unset (`search` never expands)',
   expansion_variant_budget: 'Total RRF weight shared by expansion variant lists (null = legacy weight 1 each; (0, 4])',

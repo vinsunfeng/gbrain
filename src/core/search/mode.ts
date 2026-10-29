@@ -718,6 +718,8 @@ export interface SearchKeyOverrides {
   cache_ttl_seconds?: number;
   intentWeighting?: boolean;
   keywordOrFallback?: boolean;
+  /** UDKB-300 — config override for the lexical arm input (per-call wins). */
+  lexical_arm?: 'full' | 'anchors';
   tokenBudget?: number;
   expansion?: boolean;
   expansion_variant_budget?: number | null;
@@ -1368,6 +1370,12 @@ export function loadOverridesFromConfig(
   if (kof !== undefined) {
     out.keywordOrFallback = kof === '1' || kof.toLowerCase() === 'true';
   }
+  // UDKB-300: the lexical arm input is per-call in practice (match:"semantic");
+  // the config key exists so `search modes --reset` clears it and `attributeKnob`
+  // has a copy-pasteable target. Only the two legal values parse; anything else
+  // falls through to the bundle default ('full').
+  const la = get('search.lexical_arm');
+  if (la === 'full' || la === 'anchors') out.lexical_arm = la;
   const tb = get('search.tokenBudget');
   if (tb !== undefined) {
     const n = parseInt(tb, 10);
@@ -1606,6 +1614,7 @@ export const KNOB_CONFIG_KEY: Readonly<Record<keyof ModeBundle, string>> = Objec
   cache_ttl_seconds: 'search.cache.ttl_seconds',
   intentWeighting: 'search.intentWeighting',
   keywordOrFallback: 'search.keywordOrFallback',
+  lexical_arm: 'search.lexical_arm',
   tokenBudget: 'search.tokenBudget',
   expansion: 'search.expansion',
   expansion_variant_budget: 'search.expansion_variant_budget',

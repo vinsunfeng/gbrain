@@ -95,7 +95,7 @@ export function parseSearchPaging(ctx: OperationContext, p: Record<string, unkno
   }
   if (p.cursor === undefined) return { match, offset, cursor: null };
   if (match !== 'keyword') {
-    throw opError('search_cursor_requires_keyword', 'search: cursor continues a match: "keyword" listing; this call is hybrid.',
+    throw opError('search_cursor_requires_keyword', 'search: cursor continues a match: "keyword" listing; this call is a ranked top-K (hybrid or semantic) with no next page.',
       'Send the next object from the previous response unchanged (it carries match: "keyword"). Hybrid rows are a ranked top-K with no next page.',
       { fix: { mcp: { tool: 'search', arguments: { ...p, match: 'keyword' } }, consent: [], actor: 'agent', requires_exclusive: false,
         why: 'Continues the keyword listing from the cursor.' } });

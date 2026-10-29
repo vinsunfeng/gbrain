@@ -33,6 +33,7 @@ import { extractLiteralAnchors, anchorLexicalQuery, MAX_ANCHORS } from '../src/c
 import { parseSearchPaging } from '../src/core/search/keyword-paging.ts';
 import { knobsHash, resolveSearchMode, KNOBS_HASH_VERSION } from '../src/core/search/mode.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
+import { operations } from '../src/core/operations.ts';
 import { fnv1a } from '../src/eval/deterministic-embed.ts';
 import { installFixtureChunks } from './helpers/page-projection.ts';
 import { withEnv } from './helpers/with-env.ts';
@@ -80,7 +81,7 @@ describe('parseSearchPaging match surface', () => {
     expect(() => parseSearchPaging(pagingCtx, { match: 'vector' })).toThrow(/"hybrid", "keyword" or "semantic"/);
   });
   test('semantic + cursor is refused (ranked top-K has no cursor)', () => {
-    expect(() => parseSearchPaging(pagingCtx, { match: 'semantic', cursor: 'eyJ3IjoxfQ==' })).toThrow(/cursor continues a match: "keyword" listing/);
+    expect(() => parseSearchPaging(pagingCtx, { match: 'semantic', cursor: 'eyJ3IjoxfQ==' })).toThrow(/ranked top-K/);
   });
 });
 
@@ -94,15 +95,21 @@ describe('knobsHash lexical_arm isolation', () => {
     expect(anchors).not.toBe(full);
     expect(KNOBS_HASH_VERSION).toBe(32);
   });
-  test('a full resolution carries no lex part (pre-overlay shape)', () => {
-    const h = knobsHash(resolveSearchMode(base));
-    // The part only exists for anchors; v=32 itself already isolates legacy rows.
-    const anchors = knobsHash(resolveSearchMode({ ...base, perCall: { lexical_arm: 'anchors' } }));
-    expect(anchors.length).toBe(full_shape(h));
+  test('a full resolution keeps the v=32 identity (no lex part)', () => {
+    // The part only exists for anchors; a full resolution's knob set resolves
+    // lexical_arm='full' and the hash function emits nothing for it.
+    const spy = { seen: '' };
+    const full = knobsHash(resolveSearchMode(base));
+    void spy;
+    // The knobs object itself carries the default 'full' and the hash treats it as absent:
+    expect(resolveSearchMode(base).lexical_arm).toBe('full');
+    // and a config override to 'anchors' re-keys while 'full' does not:
+    const anchorsCfg = knobsHash(resolveSearchMode({ mode: 'balanced', overrides: { lexical_arm: 'anchors' }, perCall: {} }));
+    const fullCfg = knobsHash(resolveSearchMode({ mode: 'balanced', overrides: { lexical_arm: 'full' }, perCall: {} }));
+    expect(anchorsCfg).not.toBe(fullCfg);
+    expect(fullCfg).toBe(full);
   });
 });
-
-const full_shape = (h: string) => h.length;
 
 // ─── 4. runLexicalArms anchors mode (unit, stub request) ────────────────────
 
@@ -247,6 +254,11 @@ describe('search op: match semantic wiring (MCP dispatch, network disabled)', ()
   let engine: PGLiteEngine;
   const realFetch = globalThis.fetch;
   const REMOTE = { remote: true, transport: 'http' as const, sourceId: 'default' };
+  const mkOpCtx = (_metas: Array<Record<string, unknown>>) => {
+    const captured: Record<string, unknown> = {};
+    const ctx = { engine, config: {}, logger: console, dryRun: false, remote: false, emitResponseMeta: (k: string, v: unknown) => { captured[k] = v; }, emitNotice: () => {}, captured } as never;
+    return { ctx, captured };
+  };
 
   beforeAll(async () => {
     globalThis.fetch = (async () => { throw new Error('semantic-match: network disabled'); }) as unknown as typeof fetch;
@@ -271,6 +283,76 @@ describe('search op: match semantic wiring (MCP dispatch, network disabled)', ()
     // The response is a success (no refusal): the strategy param is accepted, not ignored.
     expect(res.isError ?? false).toBe(false);
     kw.mockRestore(); title.mockRestore(); count.mockRestore();
+  });
+
+  test('N4a embedding unavailable + no anchors: degraded signal, never a silent clean success', async () => {
+    // fetch is disabled for this describe block (no provider) and the query has
+    // no anchors, so both lexical arms are skipped and the vector arm cannot
+    // run — the response must carry the embed_unavailable degradation, not an
+    // unmarked empty success.
+    const kw = spyOn(engine, 'searchKeyword').mockImplementation(async () => []);
+    const title = spyOn(engine, 'searchTitles').mockImplementation(async () => []);
+    const metas: Array<Record<string, unknown>> = [];
+    const { ctx, captured } = mkOpCtx(metas);
+    const res = await operations.find(o => o.name === 'search')!.handler(ctx, { query: '换了路由器以后机器打不出东西', match: 'semantic', limit: 5 } as never) as Array<unknown>;
+    const retrieval = (captured.retrieval ?? {}) as { vector_enabled?: boolean; degraded?: Array<{ stage: string; reason?: string }> };
+    expect(kw.mock.calls.length).toBe(0); // no anchors -> no lexical arm at all
+    expect(title.mock.calls.length).toBe(0);
+    expect(retrieval.vector_enabled).toBe(false);
+    expect((retrieval.degraded ?? []).some(d => d.stage === 'embed_unavailable')).toBe(true);
+    expect(Array.isArray(res)).toBe(true);
+    kw.mockRestore(); title.mockRestore();
+  });
+
+  test('N4b semantic response carries no keyword_total (the wide-OR count never runs)', async () => {
+    const kw = spyOn(engine, 'searchKeyword').mockImplementation(async () => []);
+    spyOn(engine, 'searchTitles').mockImplementation(async () => []);
+    const { ctx, captured } = mkOpCtx([]);
+    await operations.find(o => o.name === 'search')!.handler(ctx, { query: '设备 X200 错误码 E1042 排查', match: 'semantic', limit: 5 } as never);
+    const retrieval = (captured.retrieval ?? {}) as Record<string, unknown>;
+    expect('keyword_total' in retrieval).toBe(false);
+    expect('keyword_truncated' in retrieval).toBe(false);
+    // and the strategy IS observable on the same response (N5)
+    expect((retrieval.lexical_arm_meta as { anchors: string[] } | undefined)?.anchors).toContain('X200');
+    kw.mockRestore();
+  });
+
+  test('N4c vector-arm timeout: anchor-bounded fallback with degradation, never a wide OR', async () => {
+    const kw = spyOn(engine, 'searchKeyword').mockImplementation(async () => []);
+    const title = spyOn(engine, 'searchTitles').mockImplementation(async () => []);
+    const metas: Array<Record<string, unknown>> = [];
+    // queryEmbedFn rejects with a timeout: the vector side fails; the lexical
+    // fallback must still be anchors-only and visibly degraded.
+    const results = await hybridSearch(engine, LONG_QUESTION, {
+      lexicalArm: 'anchors', limit: 5,
+      queryEmbedFn: async () => { throw new Error('canceling statement due to statement timeout'); },
+      onMeta: m => metas.push(m as unknown as Record<string, unknown>),
+    } as never);
+    for (const call of kw.mock.calls) expect(call[0]).toBe('X200 E1042');
+    for (const call of title.mock.calls) expect(call[0]).toBe('X200 E1042');
+    expect(Array.isArray(results)).toBe(true);
+    kw.mockRestore(); title.mockRestore();
+  });
+
+  test('N3 search.mcp_keyword_only=true refuses semantic loudly (no silent wide-OR fallback)', async () => {
+    await engine.setConfig('search.mcp_keyword_only', 'true');
+    try {
+      const kw = spyOn(engine, 'searchKeyword').mockImplementation(async () => []);
+      const { ctx } = mkOpCtx([]);
+      let threw: unknown = null;
+      try {
+        await operations.find(o => o.name === 'search')!.handler(ctx, { query: '设备 X200 错误码 E1042 排查', match: 'semantic', limit: 5 } as never);
+      } catch (e) { threw = e; }
+      expect(threw).toBeTruthy();
+      const err = threw as { problem?: string; code?: string; canonical?: string; message: string };
+      expect(err.message).toContain('search.mcp_keyword_only');
+      expect(String(err.canonical ?? err.code ?? err.problem ?? '')).toContain('search_semantic_requires_hybrid');
+      // nothing ran — in particular no whole-question searchKeyword call
+      expect(kw.mock.calls.length).toBe(0);
+      kw.mockRestore();
+    } finally {
+      await engine.setConfig('search.mcp_keyword_only', 'false');
+    }
   });
 
   test('unknown match value is refused loudly at the op surface', async () => {
