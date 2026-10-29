@@ -331,6 +331,9 @@ describe('search op: match semantic wiring (MCP dispatch, network disabled)', ()
     for (const call of kw.mock.calls) expect(call[0]).toBe('X200 E1042');
     for (const call of title.mock.calls) expect(call[0]).toBe('X200 E1042');
     expect(Array.isArray(results)).toBe(true);
+    // the vector-side timeout is VISIBLE: the meta carries a degraded stamp,
+    // never an unmarked clean success.
+    expect(metas.some(m => ((m as { degraded?: unknown[] }).degraded ?? []).length > 0)).toBe(true);
     kw.mockRestore(); title.mockRestore();
   });
 

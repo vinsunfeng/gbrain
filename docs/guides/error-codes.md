@@ -3833,6 +3833,14 @@ More: [docs/guides/google-connect.md#troubleshooting](../../docs/guides/google-c
 |---|---|---|---|---|---|---|
 | A search offset was over the 10,000 limit. | The request itself was wrong or no longer matches the brain; nothing was changed. | Page with match: "keyword" and the next object each response returns; a cursor has no depth limit. | agent | `repeat the read that failed` | 1 | no |
 
+### search_semantic_requires_hybrid
+
+<a id="search_semantic_requires_hybrid"></a>
+
+| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
+|---|---|---|---|---|---|---|
+| A search with match:"semantic" was refused because this brain runs search.mcp_keyword_only: the operator opted out of embedding providers, so the vector recall the semantic strategy is built on cannot run. | Honoring the call would silently fall back to the whole-question wide-OR keyword scan the semantic strategy exists to avoid (UDKB-300 N3). | Omit match for the brain's keyword-only behavior, or ask the operator to clear search.mcp_keyword_only. | agent | `repeat the read that failed` | 1 | no |
+
 ### segmented_mirror_writer_gate
 
 <a id="segmented_mirror_writer_gate"></a>
