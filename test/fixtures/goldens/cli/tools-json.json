@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 264473,
-    "stdoutSha256": "f5647f0a0d45a36ed8685afa000792cef233379d012eeceec6fa2f9366d1b0ee",
+    "stdoutBytes": 270363,
+    "stdoutSha256": "7f5ba4e63d75e278ae9f1c039defa6ca9166c0aca8b213e27c375376b76fa634",
     "toolNames": [
       "remember",
       "entity",
@@ -17,6 +17,7 @@
       "purge_deleted_pages",
       "capture",
       "fetch",
+      "belief_history_page",
       "edit_page",
       "append_page",
       "put_pages",
@@ -118,6 +119,8 @@
       "takes_supersede",
       "takes_remove",
       "takes_rebuild",
+      "takes_embed_stale",
+      "facts_consolidate",
       "whoami",
       "sources_add",
       "sources_list",
@@ -1048,6 +1051,91 @@
         "scope": "read"
       },
       {
+        "description": "Read one keyset page of the belief ledger for one source incarnation (facts/takes/pages), permission-bound; native coverage interval, scope and incarnation reported per page.",
+        "idempotent": true,
+        "local_only": false,
+        "mutating": false,
+        "name": "belief_history_page",
+        "parameters": {
+          "after_id": "number?",
+          "before_id": "number?",
+          "descending": "boolean?",
+          "limit": "number?",
+          "min_trust": "string?",
+          "recorded_after": "string?",
+          "recorded_until": "string?",
+          "slug": "string?",
+          "source_id": "string?",
+          "subject_key": "string?",
+          "subject_keys": "array?",
+          "takes_holders": "array?"
+        },
+        "required_scopes": [],
+        "schema": {
+          "properties": {
+            "after_id": {
+              "description": "Strictly-greater keyset cursor from a previous page (id of the last row returned).",
+              "type": "number"
+            },
+            "before_id": {
+              "description": "Window upper bound (exclusive) for bounded replays.",
+              "type": "number"
+            },
+            "descending": {
+              "description": "Reverse id order (bounded replays).",
+              "type": "boolean"
+            },
+            "limit": {
+              "description": "Page size, default 1000, clamped to 1..10000 (native clamp).",
+              "type": "number"
+            },
+            "min_trust": {
+              "description": "Lowest trust tier to return (the connection floor still applies).",
+              "enum": [
+                "user_confirmed",
+                "operator_curated",
+                "tool_observed",
+                "agent_written",
+                "unknown",
+                "external_untrusted"
+              ],
+              "type": "string"
+            },
+            "recorded_after": {
+              "description": "Recorded-time lower bound (exclusive), ISO 8601.",
+              "type": "string"
+            },
+            "recorded_until": {
+              "description": "Recorded-time upper bound (inclusive), ISO 8601.",
+              "type": "string"
+            },
+            "slug": {
+              "description": "Optional page-slug filter.",
+              "type": "string"
+            },
+            "source_id": {
+              "description": "The exact source whose belief ledger is paged (must be inside the caller's granted sources).",
+              "type": "string"
+            },
+            "subject_key": {
+              "description": "Optional single subject key filter.",
+              "type": "string"
+            },
+            "subject_keys": {
+              "description": "Optional subject-key list filter.",
+              "type": "array"
+            },
+            "takes_holders": {
+              "description": "Optional take-holder filter.",
+              "type": "array"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "scope": "read"
+      },
+      {
         "description": "Change part of a page: prefer this over put_page for small changes. expected_revision: from get_page include_content:true. Each old_text must match exactly once (in `within` if set); applied in order, all or none. Stale revision: revision_conflict.",
         "idempotent": true,
         "local_only": false,
@@ -1606,7 +1694,7 @@
         "scope": "write"
       },
       {
-        "description": "Cheap hybrid search, no LLM expansion, top 20: exact tokens, names, field values. NOT proof of coverage; match: \"keyword\" pages every keyword match and takes OR across quoted names or codes (\"A\" OR \"B\" OR …): one call lists every page matching any. Name lists: entity names. Concepts/landscape or people/companies/projects by topic: `query`; lists: list_pages; personal: get_recent_salience. return_unit: sections or conversations. fields: \"full\" adds diagnostics.",
+        "description": "Cheap hybrid search, no LLM expansion, top 20: exact tokens, names, field values. NOT proof of coverage; match: \"keyword\" pages every match, OR across quoted names or codes: lists every match. Name lists: entity names. Concepts/landscape or people/companies/projects by topic: `query`; lists: list_pages; personal: get_recent_salience. return_unit: sections or conversations. fields: \"full\" adds diagnostics.",
         "idempotent": true,
         "local_only": false,
         "mutating": false,
@@ -1651,10 +1739,11 @@
               "type": "number"
             },
             "match": {
-              "description": "keyword: every match, paged.",
+              "description": "keyword: every match, paged. semantic: vector-first, codes kept.",
               "enum": [
                 "hybrid",
-                "keyword"
+                "keyword",
+                "semantic"
               ],
               "type": "string"
             },
@@ -5519,6 +5608,60 @@
         "scope": "write"
       },
       {
+        "description": "Embed stale takes (typed claims) into the vector index using the native embed-takes pass. Idempotent: only rows with NULL embeddings are processed. Returns counts.",
+        "idempotent": false,
+        "local_only": false,
+        "mutating": false,
+        "name": "takes_embed_stale",
+        "parameters": {
+          "batch_size": "number?",
+          "dry_run": "boolean?"
+        },
+        "required_scopes": [],
+        "schema": {
+          "properties": {
+            "batch_size": {
+              "description": "Rows per provider batch (default 100).",
+              "type": "number"
+            },
+            "dry_run": {
+              "description": "Count only, embed nothing.",
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "scope": "write"
+      },
+      {
+        "description": "Run the native facts->takes consolidation pass (bounded). Idempotent: consolidated facts are marked and never re-processed; repeat calls only see new buckets. Returns bucket/take counts.",
+        "idempotent": false,
+        "local_only": false,
+        "mutating": false,
+        "name": "facts_consolidate",
+        "parameters": {
+          "dry_run": "boolean?",
+          "source_id": "string?"
+        },
+        "required_scopes": [],
+        "schema": {
+          "properties": {
+            "dry_run": {
+              "description": "Count buckets only, write nothing.",
+              "type": "boolean"
+            },
+            "source_id": {
+              "description": "Restrict the bucket scan to one source (undefined = brain-wide, historical behaviour).",
+              "type": "string"
+            }
+          },
+          "required": [],
+          "type": "object"
+        },
+        "scope": "write"
+      },
+      {
         "description": "Your identity: transport, scopes and, over OAuth, client, source_id and federated_read.",
         "idempotent": true,
         "local_only": false,
@@ -6579,8 +6722,10 @@
         "mutating": true,
         "name": "extract_facts",
         "parameters": {
+          "continue_completion": "object?",
           "entity_hints": "array?",
           "is_dream_generated": "boolean?",
+          "job_binding": "string?",
           "request_id": "string?",
           "session_id": "string?",
           "source_slug": "string?",
@@ -6591,6 +6736,29 @@
         "required_scopes": [],
         "schema": {
           "properties": {
+            "continue_completion": {
+              "additionalProperties": false,
+              "description": "UDKB-237 F2: attribute an ALREADY-committed managed-facts batch (whose rows predate job binding) to THIS run instead of extracting. Requires job_binding. The original completion is re-verified (entity+complete committed, digests, fact ids, DB rows) at attribution time; history rows are never rewritten and no extraction runs.",
+              "properties": {
+                "completion_request_id": {
+                  "description": "The original completion request id (receipt of the prior extract).",
+                  "type": "string"
+                },
+                "expected_fact_ids": {
+                  "description": "The original outcome fact ids — re-verified row-level.",
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "expected_input_digest": {
+                  "description": "The original batch input digest (64-hex) — pins the attributed content.",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
             "entity_hints": {
               "description": "Existing canonical entity slugs the agent has already resolved. Helps the extractor pick the right slug. Only the first 5 are forwarded to the extractor (#4209) — the response reports entity_hints_used / entity_hints_dropped; pass the most load-bearing slugs first.",
               "items": {
@@ -6601,6 +6769,10 @@
             "is_dream_generated": {
               "description": "When true, extraction is skipped (anti-loop). Caller flips this on for pages with dream_generated:true frontmatter.",
               "type": "boolean"
+            },
+            "job_binding": {
+              "description": "UDKB-181: dispatching scheduler run id. Persisted with the durable write request; the response job_binding verdict verifies this exact id against the stored intent and requires committed state.",
+              "type": "string"
             },
             "request_id": {
               "description": "Reuse only to retry. Managed extraction returns durable receipts; when omitted, each call gets a new UUID. Unmanaged extraction retains its legacy non-journaled behavior.",
