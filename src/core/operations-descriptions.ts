@@ -54,8 +54,13 @@ export const QUERY_DESCRIPTION =
 export const SEARCH_DESCRIPTION =
   "Cheap hybrid search, no LLM expansion, top 20: exact tokens, names, field values. NOT proof of coverage; match: \"keyword\" pages every keyword match and takes OR across quoted names or codes (\"A\" OR \"B\" OR …): one call lists every page matching any. Name lists: entity names. Concepts/landscape or people/companies/projects by topic: `query`; lists: list_pages; personal: get_recent_salience. return_unit: sections or conversations. fields: \"full\" adds diagnostics.";
 
-/** `search`'s `match` param (Cat 40 Hard F2). */
-export const SEARCH_MATCH_DESCRIPTION = 'keyword: every match, paged.';
+/**
+ * `search`'s `match` param (Cat 40 Hard F2). UDKB-300 local overlay adds
+ * `semantic`: vector-primary recall; literal anchors (codes, domains) in the
+ * question still drive a bounded lexical arm — the whole question is never
+ * expanded into the wide-OR keyword shape.
+ */
+export const SEARCH_MATCH_DESCRIPTION = 'keyword: every match, paged. semantic: meaning-first (vector) recall, codes/domains kept as anchors.';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // v0.32.6 — contradiction probe MCP surface (M3)

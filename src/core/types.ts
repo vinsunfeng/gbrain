@@ -2191,6 +2191,13 @@ export interface HybridSearchMeta {
   /** #5989: the bounded CJK keyword arm's outcome and wall time (separate from total hybrid latency). */
   keyword_candidates?: import('./engine-sql/cjk-search.ts').CjkKeywordMeta;
   /**
+   * UDKB-300 (local overlay, match:"semantic") — the anchors-mode lexical
+   * arm decision: the extracted anchors and the effective lexical query
+   * (null when no anchors existed and the arm was skipped). Absent on every
+   * `full` (default/keyword) path.
+   */
+  lexical_arm_meta?: { arm: 'anchors'; anchors: string[]; lexical_query: string | null };
+  /**
    * v0.42.3.0 — autocut decision (signal, cut point, kept/total, gapRatio).
    * Omitted when autocut didn't run (no reranker). Surfaced for
    * `gbrain search --explain`.

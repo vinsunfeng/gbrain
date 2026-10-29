@@ -851,6 +851,17 @@ export interface HybridSearchOpts extends SearchOpts {
    *  kind, seeds resolved, candidates, errored). Best-effort. */
   onRelationalMeta?: (meta: import('./relational-recall.ts').RelationalArmMeta) => void;
   /**
+   * UDKB-300 (local overlay, match:"semantic") — the lexical recall arm's
+   * input. `'full'` (default, unchanged): the keyword/title arms search the
+   * caller's whole question. `'anchors'`: the arms search only the bounded
+   * literal anchors extracted from the question (literal-anchors.ts); with no
+   * anchors both arms are skipped and vector recall serves alone. The whole
+   * question is never expanded into a wide OR under `'anchors'`. Threaded
+   * through resolveSearchMode (knobsHash `lex=`) so the semantic cache cannot
+   * cross-serve rows between strategies.
+   */
+  lexicalArm?: 'full' | 'anchors';
+  /**
    * T4/D5 — per-call search-mode selector (one of SEARCH_MODES). Selects the
    * whole mode bundle for this call, overriding the server-configured mode.
    * The op layer passes this ONLY for trusted/local callers (ctx.remote ===

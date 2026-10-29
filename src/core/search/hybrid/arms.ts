@@ -21,6 +21,7 @@ import { resolveEffectiveRecency, resolveEffectiveSalience } from './effective-m
 import { searchSalvageEnabled } from '../token-budget.ts';
 import { isDatetimeInputError, warnOncePerProcess } from '../../utils.ts';
 import { withUrgentSearchConnections } from '../connection-budget.ts';
+import { anchorLexicalQuery, extractLiteralAnchors } from '../literal-anchors.ts';
 
 export interface LexicalArms {
   earlyModality: ModalityMode;
@@ -47,6 +48,53 @@ export async function resolveEarlyModality(req: HybridRequest): Promise<Modality
 /** Keyword + title FTS arms, fetched concurrently (fail-open per arm, rethrow when both hit a dead database). */
 export async function runLexicalArms(req: HybridRequest, earlyModality: ModalityMode): Promise<LexicalArms> {
   const { engine, query, opts, searchOpts, identityTierOpts, degraded } = req;
+  // UDKB-300 (match:"semantic"): the lexical arms search ONLY the bounded
+  // literal anchors (codes/domains) extracted from the question — never the
+  // whole question. No anchors → both arms are skipped and vector recall
+  // serves alone (the documented pure-CJK posture). The anchors and the
+  // effective lexical query are surfaced on the request meta so the strategy
+  // is observable, not silent.
+  if (opts?.lexicalArm === 'anchors') {
+    const anchors = extractLiteralAnchors(query);
+    const lexicalQuery = anchorLexicalQuery(anchors);
+    req.lexicalArmMeta = { arm: 'anchors', anchors, lexical_query: lexicalQuery === '' ? null : lexicalQuery };
+    if (lexicalQuery === '' || earlyModality === 'image') {
+      return { earlyModality, keywordResults: [], titleResults: [], exactLookupOpts: { ...identityTierOpts, titleCandidates: [], takesHoldersAllowList: opts?.takesHoldersAllowList, type: opts?.type, types: opts?.types } };
+    }
+    // Same db-availability contract as the full arm below: fail-open PER ARM
+    // for degraded arms; rethrow only when BOTH lexical arms hit a dead
+    // database (an arm that succeeded — even with zero rows — proves the DB
+    // is alive and the vector arms may still serve).
+    let keywordAccessError: unknown = null;
+    let titleAccessError: unknown = null;
+    const [keywordResults, titleResults] = await Promise.all([
+      req.timer.overlap('keyword_arm', engine.searchKeyword(lexicalQuery, { ...searchOpts, keywordTimeoutCache: true }).catch((err: unknown) => {
+        if (isDatetimeInputError(err)) throw err;
+        if (isKeywordSkippedAfterTimeout(err)) {
+          pushDegraded(degraded, 'keyword_arm_failed', 'skipped_after_timeout');
+          warnOncePerProcess('search-keyword-arm-skipped', `[gbrain] searchKeyword arm skipped (fail-open): ${err.message}`);
+          return [] as SearchResult[];
+        }
+        if (isDbAccessFailure(err)) keywordAccessError = err;
+        pushDegraded(degraded, 'keyword_arm_failed', isTimeoutError(err) ? 'timeout' : 'provider_error');
+        warnOncePerProcess('search-keyword-arm-failed', `[gbrain] searchKeyword arm failed (fail-open, keyword candidates skipped): ${err instanceof Error ? err.message : String(err)}`);
+        return [] as SearchResult[];
+      })),
+      req.timer.overlap('title_arm', engine.searchTitles(lexicalQuery, searchOpts).catch((err: unknown) => {
+        if (isDatetimeInputError(err)) throw err;
+        if (isDbAccessFailure(err)) titleAccessError = err;
+        pushDegraded(degraded, 'title_arm_failed', isTimeoutError(err) ? 'timeout' : 'provider_error');
+        warnOncePerProcess('search-titles-arm-failed', `[gbrain] searchTitles arm failed (fail-open, title candidates skipped): ${err instanceof Error ? err.message : String(err)}`);
+        return [] as SearchResult[];
+      })),
+    ]);
+    if (keywordAccessError && titleAccessError) {
+      throw keywordAccessError;
+    }
+    markKeywordHits(keywordResults);
+    markKeywordHits(titleResults);
+    return { earlyModality, keywordResults, titleResults, exactLookupOpts: { ...identityTierOpts, titleCandidates: titleResults, takesHoldersAllowList: opts?.takesHoldersAllowList, type: opts?.type, types: opts?.types } };
+  }
   // Run keyword search (always available, no API key needed).
   //
   // v0.36 cross-modal (D9): skip keyword for 'image'-only modality. Image

@@ -78,6 +78,8 @@ export interface HybridRequest {
   vectorPoolUnderfill: HybridSearchMeta['vector_pool_underfilled'];
   /** #5989: the last bounded CJK keyword arm outcome. */
   keywordCandidates?: HybridSearchMeta['keyword_candidates'];
+  /** UDKB-300 (match:"semantic"): the anchors-mode lexical arm decision, folded into the emitted meta. */
+  lexicalArmMeta?: HybridSearchMeta['lexical_arm_meta'];
   /** Set when the cosine re-score fell back from SQL to JavaScript (search/cosine-rescore.ts). */
   cosineRescore?: HybridSearchMeta['cosine_rescore'];
   /** v0.25.0: whether query expansion actually produced variants (onMeta). */
@@ -129,6 +131,9 @@ export async function resolveHybridRequest(
     mode: opts?.mode ?? modeInput.mode,
     overrides: modeInput.overrides,
     perCall: {
+      // UDKB-300 — the lexical arm input threads into BOTH the inner search
+      // and this resolver so the knobsHash `lex=` part matches on both sides.
+      lexical_arm: opts?.lexicalArm,
       intentWeighting: opts?.intentWeighting,
       tokenBudget: opts?.tokenBudget,
       expansion: opts?.expansion,
@@ -370,7 +375,9 @@ export async function applyIdentityBoosts(req: HybridRequest, list: SearchResult
   // never waits.
 export function emitHybridMeta(req: HybridRequest, armMeta: HybridSearchMeta): void {
   const { engine, opts } = req;
-  const rawMeta = req.keywordCandidates ? { ...armMeta, keyword_candidates: req.keywordCandidates } : armMeta;
+  const rawMeta = req.keywordCandidates || req.lexicalArmMeta
+    ? { ...armMeta, ...(req.keywordCandidates ? { keyword_candidates: req.keywordCandidates } : {}), ...(req.lexicalArmMeta ? { lexical_arm_meta: req.lexicalArmMeta } : {}) }
+    : armMeta;
   const decide = decideMetaFor(req.decide);
   const answerability = req.decide?.answerability;
   const meta: HybridSearchMeta = decide || req.rerankMeta || answerability || req.relationalPlan || req.collapse

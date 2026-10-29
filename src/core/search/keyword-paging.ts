@@ -29,7 +29,12 @@ import { invalidParam } from '../ops/op-fix.ts';
 import { expandEngineTypeFilters } from '../schema-pack/query-types.ts';
 import { KEYWORD_COUNT_CAP, type KeywordPageAfter } from './keyword-statement.ts';
 
-export type SearchMatch = 'hybrid' | 'keyword';
+/**
+ * UDKB-300 (local overlay): `semantic` = vector-primary hybrid with the
+ * lexical recall arm fed only bounded literal anchors (literal-anchors.ts),
+ * never the whole question's wide OR. Ranked top-K like hybrid — no cursor.
+ */
+export type SearchMatch = 'hybrid' | 'keyword' | 'semantic';
 
 export const SEARCH_OFFSET_CAP = 10_000;
 /**
@@ -72,10 +77,10 @@ function decodeCursor(raw: string, p: Record<string, unknown>): KeywordCursor | 
 
 /** Validates `match`, `cursor`, `offset` and a remote `mode` before any search runs. */
 export function parseSearchPaging(ctx: OperationContext, p: Record<string, unknown>): SearchPaging {
-  if (p.match !== undefined && p.match !== 'hybrid' && p.match !== 'keyword') {
-    throw invalidParam(ctx, 'search', 'match', `\`match\` must be "hybrid" or "keyword" (got ${JSON.stringify(p.match)}).`, { choices: ['hybrid', 'keyword'], example: 'keyword' });
+  if (p.match !== undefined && p.match !== 'hybrid' && p.match !== 'keyword' && p.match !== 'semantic') {
+    throw invalidParam(ctx, 'search', 'match', `\`match\` must be "hybrid", "keyword" or "semantic" (got ${JSON.stringify(p.match)}).`, { choices: ['hybrid', 'keyword', 'semantic'], example: 'keyword' });
   }
-  const match: SearchMatch = p.match === 'keyword' ? 'keyword' : 'hybrid';
+  const match: SearchMatch = p.match === 'keyword' ? 'keyword' : p.match === 'semantic' ? 'semantic' : 'hybrid';
   if (ctx.remote !== false && typeof p.mode === 'string' && p.mode !== '') {
     const { mode: _mode, ...rest } = p;
     throw opError('search_mode_local_only', 'search: mode is set by the brain\'s operator and cannot be chosen per call.',

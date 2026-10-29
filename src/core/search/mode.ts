@@ -108,6 +108,15 @@ export interface ModeBundle {
    */
   keywordOrFallback: boolean;
   /**
+   * UDKB-300 (local overlay, match:"semantic") — the lexical recall arm's
+   * input. 'full' (every bundle's default, unchanged behavior): the
+   * keyword/title arms search the caller's whole question. 'anchors': the
+   * arms search only bounded literal anchors (literal-anchors.ts); with no
+   * anchors both arms are skipped. Per-call only in practice (the
+   * search op's match:"semantic"); folds into knobsHash `lex=`.
+   */
+  lexical_arm: 'full' | 'anchors';
+  /**
    * Per-call token budget cap (PR #897). undefined = no-op (tokenmax).
    * 4000 = tight (conservative, fits Haiku context loop).
    * 12000 = balanced (sweet-spot for Sonnet).
@@ -484,6 +493,8 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     cache_ttl_seconds: 3600,
     intentWeighting: true,
     keywordOrFallback: true,
+    // UDKB-300 local overlay: whole-question lexical arm (default posture).
+    lexical_arm: 'full' as const,
     tokenBudget: 4000,
     expansion: false,
     expansion_variant_budget: null,
@@ -548,6 +559,8 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     cache_ttl_seconds: 3600,
     intentWeighting: true,
     keywordOrFallback: true,
+    // UDKB-300 local overlay: whole-question lexical arm (default posture).
+    lexical_arm: 'full' as const,
     tokenBudget: 12000,
     expansion: false,
     expansion_variant_budget: null,
@@ -619,6 +632,8 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     cache_ttl_seconds: 3600,
     intentWeighting: true,
     keywordOrFallback: true,
+    // UDKB-300 local overlay: whole-question lexical arm (default posture).
+    lexical_arm: 'full' as const,
     tokenBudget: undefined,
     expansion: false, // GBRA-94 (2026-10-14): strict recall@10 298 vs 299 with the reranker, `query` p50 2,022 -> 227 ms
     expansion_variant_budget: null,
@@ -767,6 +782,8 @@ export interface SearchKeyOverrides {
  * caller's explicit field overrides.
  */
 export interface SearchPerCallOpts {
+  /** UDKB-300 — per-call lexical arm input ('full' default). */
+  lexical_arm?: 'full' | 'anchors';
   cache_enabled?: boolean;
   cache_similarity_threshold?: number;
   cache_ttl_seconds?: number;
@@ -893,6 +910,7 @@ export function resolveSearchMode(input: ResolveSearchModeInput): ResolvedSearch
     cache_ttl_seconds: pick('cache_ttl_seconds'),
     intentWeighting: pick('intentWeighting'),
     keywordOrFallback: pick('keywordOrFallback'),
+    lexical_arm: pick('lexical_arm'),
     tokenBudget: pick('tokenBudget'),
     expansion: pick('expansion'),
     expansion_variant_budget: pick('expansion_variant_budget'),
@@ -986,7 +1004,12 @@ export function attributeKnob<K extends keyof ModeBundle>(
  * reorder or add a knob without bumping a constant — a hash collision would
  * mean stale cache rows silently reading the wrong shape.
  */
-export const KNOBS_HASH_VERSION = 31;
+// v=32 (UDKB-300 local overlay, append-only): lexical_arm. An 'anchors'
+// (match:"semantic") write — a result set whose lexical recall came only
+// from bounded anchors or no lexical arm at all — must never serve a
+// 'full' (default hybrid) lookup and vice versa. One-time cold-miss on
+// upgrade as v=31 rows become unreachable.
+export const KNOBS_HASH_VERSION = 32;
 
 /**
  * v0.36 (D8 / CDX-2) — second-arg context for the cache key. The
@@ -1296,6 +1319,10 @@ export function knobsHash(
     // Collapse and rank priors (append-only, emitted only when turned off).
     ...(knobs.collapse === false ? ['col=0'] : []),
     ...(knobs.rank_priors === false ? ['rpr=0'] : []),
+    // v=32 (UDKB-300, append-only): emitted only for 'anchors'
+    // (match:"semantic"), so every full/keyword key keeps its v=32 shape
+    // and only semantic writes/lookups carry the part.
+    ...(knobs.lexical_arm === 'anchors' ? ['lex=anchors'] : []),
   ];
   // #5691 (append-only, no version bump): only a non-empty query prefix adds
   // a part, so every row written without one keeps its key.

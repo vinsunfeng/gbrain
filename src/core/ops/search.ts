@@ -714,7 +714,7 @@ const search: Operation = {
     query: { type: 'string', required: true, description: "Exact tokens or names, e.g. 'acme-example series A'." },
     limit: { type: 'number', description: 'Default 20.' },
     offset: { type: 'number', description: 'Rows to skip.' },
-    match: { type: 'string', enum: ['hybrid', 'keyword'], description: SEARCH_MATCH_DESCRIPTION },
+    match: { type: 'string', enum: ['hybrid', 'keyword', 'semantic'], description: SEARCH_MATCH_DESCRIPTION },
     cursor: { type: 'string', description: 'From next.' },
     mode: { type: 'string', description: 'Local callers only.', fullSurfaceOnly: true },
     // #4398: per-call source scope, mirroring `query` — MCP clients passed it
@@ -812,9 +812,14 @@ const search: Operation = {
 
     // Cheap-hybrid (D4/D15): full vector+keyword+RRF+pool+title+alias, but
     // expansion OFF (no per-call LLM cost). `query` op is the full-control variant.
+    // UDKB-300 local overlay: match:"semantic" keeps this pipeline but feeds
+    // the lexical arms only bounded literal anchors (never the full question's
+    // wide OR) and skips the full-question keyword_count — the count is itself
+    // a wide-OR scan over the whole question.
+    const semanticStrategy = paging.match === 'semantic';
     let capturedMeta: HybridSearchMeta | null = null;
     const searchDone = Promise.withResolvers<void>();
-    const keywordCount = timings.overlap('keyword_count', startKeywordCount(ctx.engine, queryText, types, readOpts, searchDone.promise));
+    const keywordCount = semanticStrategy ? null : timings.overlap('keyword_count', startKeywordCount(ctx.engine, queryText, types, readOpts, searchDone.promise));
     const resolving = offset === 0 ? startEntityResolution(ctx, queryText, { ...scope, excludePrivate }) : undefined;
     const explainPrep = await setup(() => prepareExplainTarget(ctx, p, scope, excludePrivate, 'search'));
     const searchOpts = {
@@ -833,6 +838,8 @@ const search: Operation = {
       recency: p.recency as 'off' | 'on' | 'strong' | undefined,
       decide: { remote: ctx.remote !== false },
       ...(plan?.rankCut ? { pageRankCut: plan.rankCut } : {}),
+      // UDKB-300: the strategy is explicit per call; default/keyword stay 'full'.
+      ...(semanticStrategy ? { lexicalArm: 'anchors' as const } : {}),
       _timings: timings,
     };
     const primary = await hybridSearchCached(ctx.engine, queryText, {
@@ -853,7 +860,9 @@ const search: Operation = {
     // #3800: cap AFTER capture/meta so eval + cache see the real payload.
     return evidenceOutput(ctx, p, results, plan, { ...scope, excludePrivate }, capturedMeta, snippetCap, timings,
       async rows => withCountMeta(withExplainTarget({ ...(await buildRetrievalResponseMeta(ctx, scope, queryText, rows, capturedMeta, { conceptHint: true, types, typeFilterNotice: typeFilter.notice, declarations, feedbackOp: 'search', entity: fanned.entity, filterHintFor: { op: 'search', p }, timings })), ...(fanned.fanout ? { fanout: fanned.fanout } : {}) }, finishExplainTarget(ctx, p, explainPrep, results, 'search')),
-        keywordCountMeta(await timings.part('response', 'keyword_count', () => keywordCount), offset + limit)));
+        // UDKB-300: semantic skips the wide-OR keyword_count entirely —
+        // keyword_total is a full-question OR count this strategy must not run.
+        semanticStrategy ? { meta: {} } : keywordCountMeta(await timings.part('response', 'keyword_count', () => keywordCount!), offset + limit)));
   },
   scope: 'read', mutating: false,
   cliHints: { name: 'search', positional: ['query'] },

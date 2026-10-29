@@ -51,6 +51,9 @@ export async function resolveCacheSearchMode(engine: BrainEngine, opts: HybridSe
     mode: opts?.mode ?? modeInputForCache.mode,
     overrides: modeInputForCache.overrides,
     perCall: {
+      // UDKB-300 — the lexical arm input threads into BOTH the inner search
+      // and this resolver so the knobsHash `lex=` part matches on both sides.
+      lexical_arm: opts?.lexicalArm,
       cache_enabled: opts?.useCache,
       tokenBudget: opts?.tokenBudget,
       expansion: opts?.expansion,
