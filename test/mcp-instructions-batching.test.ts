@@ -34,8 +34,14 @@ describe('batching guidance', () => {
   });
 
   test('search says keyword mode takes OR across quoted names and points to entity names', () => {
-    expect(SEARCH_DESCRIPTION).toContain('match: "keyword" pages every keyword match and takes OR across quoted names or codes ("A" OR "B" OR …)');
-    expect(SEARCH_DESCRIPTION).toContain('one call lists every page matching any');
+    // R1b (UDKB-300 round 3): the description was compressed back inside the
+    // starter schema budget; the contract intent is unchanged — keyword mode
+    // must still tell the agent it ORs across quoted names/codes and lists
+    // every match.
+    expect(SEARCH_DESCRIPTION).toContain('match: "keyword" pages every match');
+    expect(SEARCH_DESCRIPTION).toContain('OR across quoted names or codes');
+    expect(SEARCH_DESCRIPTION).toContain('lists every match');
+    expect(SEARCH_DESCRIPTION).toContain('Name lists: entity names.');
     expect(SEARCH_DESCRIPTION).toContain("Name lists: entity names.");
   });
 });

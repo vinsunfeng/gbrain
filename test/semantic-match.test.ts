@@ -333,7 +333,8 @@ describe('search op: match semantic wiring (MCP dispatch, network disabled)', ()
     expect(Array.isArray(results)).toBe(true);
     // the vector-side timeout is VISIBLE: the meta carries a degraded stamp,
     // never an unmarked clean success.
-    expect(metas.some(m => ((m as { degraded?: unknown[] }).degraded ?? []).length > 0)).toBe(true);
+    const stamps = metas.flatMap(m => ((m as { degraded?: Array<{ stage: string }> }).degraded ?? []).map(d => d.stage));
+    expect(stamps).toContain('embed_timeout');
     kw.mockRestore(); title.mockRestore();
   });
 
