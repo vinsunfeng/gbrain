@@ -96,6 +96,12 @@ export interface RunThinkOpts {
   excludePrivate?: boolean;
   /** Inject an LLM client (for tests). Defaults to a fresh Anthropic SDK client. */
   client?: ThinkLLMClient;
+  /**
+   * UDKB-295: explicit opt-in retrieval strategy for the gather page streams.
+   * `'semantic'` threads lexicalArm:'anchors' (UDKB-300) into both hybridSearch
+   * legs and surfaces the hybrid meta in gather diagnostics. Absent = default.
+   */
+  retrievalMatch?: 'semantic';
   /** Inject a question-embedding function. When omitted, vector takes search is skipped. */
   embedQuestion?: (q: string) => Promise<Float32Array | null>;
   /** Pure-test escape: return synthesized payload without calling any LLM. */
@@ -253,6 +259,16 @@ export interface ThinkResult {
     takesFromKeyword: number;
     takesFromVector: number;
     graphHits: number;
+    /**
+     * UDKB-295: present ONLY under the explicit retrievalMatch:'semantic'
+     * opt-in — the hybrid meta proving the strategy ran (anchors + effective
+     * lexical query) and its degraded stamps. Absent on the default path.
+     */
+    retrieval?: {
+      strategy: 'semantic';
+      lexical_arm_meta?: { arm: 'anchors'; anchors: string[]; lexical_query: string | null };
+      degraded?: Array<{ stage: string; reason?: string }>;
+    };
   };
   /** USD cost computed from `usage` + `canonicalLookup(modelUsed)`, when both are available. */
   cost_usd?: number;
@@ -661,6 +677,7 @@ export async function runThink(
     ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
     ...(opts.allowedSources !== undefined ? { sourceIds: opts.allowedSources } : {}),
     ...(thinkDecide?.searchIntent ? { decideIntent: thinkDecide.searchIntent } : {}),
+    ...(opts.retrievalMatch === 'semantic' ? { retrievalMatch: 'semantic' as const } : {}),
   });
   // D6: per-stream gather failures surface as typed codes (GATHER_*_FAILED);
   // raw error text stays on stderr. Distinguishes an errored stream from a
@@ -908,6 +925,7 @@ export async function runThink(
           takesFromKeyword: gather.diagnostics.takesFromKeyword,
           takesFromVector: gather.diagnostics.takesFromVector,
           graphHits: gather.diagnostics.graphHits,
+          ...(gather.diagnostics.retrieval ? { retrieval: gather.diagnostics.retrieval } : {}),
         },
       };
     }
@@ -1047,6 +1065,7 @@ export async function runThink(
       takesFromKeyword: gather.diagnostics.takesFromKeyword,
       takesFromVector: gather.diagnostics.takesFromVector,
       graphHits: gather.diagnostics.graphHits,
+      ...(gather.diagnostics.retrieval ? { retrieval: gather.diagnostics.retrieval } : {}),
     },
     temporal: { reference_date: temporal.referenceDate, time_zone: temporal.timeZone },
     ...windowMeta,

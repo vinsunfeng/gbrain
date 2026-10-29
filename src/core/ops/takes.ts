@@ -11,7 +11,7 @@ import { MERGE_PRECONDITION_PARAMS, WRITE_REQUEST_PARAM } from '../persistence/p
 import { opError, type Operation, type OperationContext } from './contract.ts';
 import { MIN_TRUST_PARAM, resolveReadEligibility } from '../eligibility/policy.ts';
 import { stampRowTrust } from '../eligibility/stamp.ts';
-import { opTransport, paramUse } from './op-fix.ts';
+import { invalidParam, opTransport, paramUse } from './op-fix.ts';
 import {
   readPolicyOpts,
   readHolders,
@@ -295,6 +295,7 @@ const think: Operation = {
     since: { type: 'string', description: 'Start of temporal window (YYYY-MM-DD or YYYY-MM). Omit both bounds and a question naming one explicit date (2026-09-15, 2026-09, September 2026) is bounded to it; the result says window_source.' },
     until: { type: 'string', description: 'End of temporal window' },
     reference_date: { type: 'string', description: 'YYYY-MM-DD the question\'s relative time words resolve against (default: today in brain.timezone).' },
+    match: { type: 'string', enum: ['semantic'], description: 'Retrieval strategy for the page streams: "semantic" = vector-first with bounded literal anchors (codes/domains) — the whole question is never expanded into a wide-OR keyword scan. Omit for the default hybrid retrieval.' },
   },
   // Local CLI can persist with save/take; remote/MCP callers are forced
   // read-only below before runThink/persistSynthesis sees those flags.
@@ -313,6 +314,11 @@ const think: Operation = {
     const { runThink, persistSynthesis } = await import('../think/index.ts');
     const result = await runThink(ctx.engine, {
       question: String(p.question),
+      // UDKB-295 (PM decision 2026-10-30): explicit opt-in — only 'semantic'
+      // is legal; anything else is refused loudly (never silently ignored).
+      ...(p.match !== undefined ? (p.match === 'semantic'
+        ? { retrievalMatch: 'semantic' as const }
+        : (() => { throw invalidParam(ctx, 'think', 'match', `\`match\` must be "semantic" (got ${JSON.stringify(p.match)}).`, { choices: ['semantic'], example: 'semantic' }); })()) : {}),
       // #3734: MCP think must populate the question vector for takes retrieval.
       embedQuestion: (q) => embedQueryWithPrefix(ctx.engine, q),
       anchor: p.anchor ? String(p.anchor) : undefined,

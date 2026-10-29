@@ -54,6 +54,14 @@ export interface ThinkGatherOpts {
   sourceIds?: string[];
   /** System One S2: think's one precomputed search-intent answer, shared by the gather legs. */
   decideIntent?: IntentAsk;
+  /**
+   * UDKB-295 (PM decision 2026-10-30): explicit opt-in retrieval strategy for
+   * the hybrid page streams. `'semantic'` threads the already-shipped
+   * `lexicalArm:'anchors'` knob (UDKB-300) into BOTH hybridSearch legs, so the
+   * lexical arms see only bounded literal anchors — never the whole question's
+   * wide OR. Absent = today's behavior, byte-identical.
+   */
+  retrievalMatch?: 'semantic';
 }
 
 export interface ThinkGatherResult {
@@ -78,6 +86,17 @@ export interface ThinkGatherResult {
     graphHits: number;
     questionSanitizedFor: 'expansion' | 'none';
     window?: { dropped: number; undatedKept: number };
+    /**
+     * UDKB-295: present ONLY under retrievalMatch:'semantic' — the hybrid
+     * meta (anchors + effective lexical query + degraded stamps) read back so
+     * an opted-in caller can see the strategy actually ran and how it
+     * degraded. The default path never sets this field (contract unchanged).
+     */
+    retrieval?: {
+      strategy: 'semantic';
+      lexical_arm_meta?: { arm: 'anchors'; anchors: string[]; lexical_query: string | null };
+      degraded?: Array<{ stage: string; reason?: string }>;
+    };
   };
 }
 
@@ -167,6 +186,14 @@ export async function runGather(
   // return #5890): each cuts BEFORE the limit slice, so an evidence gather
   // sized for breadth (default 40) could collapse to 1-6 pages and starve
   // synthesis. Precision trimming is the synth prompt's job here.
+  // UDKB-295 opt-in: capture the hybrid meta for the semantic diagnostics.
+  let retrievalMeta: ThinkGatherResult['diagnostics']['retrieval'];
+  const retrievalArm = opts.retrievalMatch === 'semantic'
+    ? { lexicalArm: 'anchors' as const, onMeta: (m: { lexical_arm_meta?: NonNullable<ThinkGatherResult['diagnostics']['retrieval']>['lexical_arm_meta']; degraded?: Array<{ stage: string; reason?: string }> }) => {
+        if (m.lexical_arm_meta) retrievalMeta = { strategy: 'semantic', lexical_arm_meta: m.lexical_arm_meta };
+        if (m.degraded?.length) retrievalMeta = { strategy: 'semantic', ...(retrievalMeta?.lexical_arm_meta ? { lexical_arm_meta: retrievalMeta.lexical_arm_meta } : {}), degraded: m.degraded };
+      } }
+    : {};
   const pagesPromise = (window ? Promise.all([
     hybridSearch(engine, opts.question, {
       limit: Math.min(gatherLimit * 4, 200),
@@ -174,6 +201,7 @@ export async function runGather(
       ...INTERNAL_BREADTH_SEARCH_OPTS,
       ...pageScope,
       decide,
+      ...retrievalArm,
     }),
     engine.listPages({
       ...(window.startMs !== null ? { effective_after: new Date(window.startMs).toISOString() } : {}),
@@ -200,6 +228,7 @@ export async function runGather(
     ...INTERNAL_BREADTH_SEARCH_OPTS,
     ...pageScope,
     decide,
+    ...retrievalArm,
   })).catch((e) => {
     warnings.push('GATHER_HYBRID_FAILED');
     process.stderr.write(`[think.gather] hybrid stream failed: ${(e as Error).message}\n`);
@@ -307,6 +336,7 @@ export async function runGather(
     graphSlugs,
     warnings,
     diagnostics: {
+      ...(retrievalMeta ? { retrieval: retrievalMeta } : {}),
       pagesFromHybrid,
       takesFromKeyword: takesKw.length,
       takesFromVector: takesVec.length,
