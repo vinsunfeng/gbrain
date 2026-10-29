@@ -4305,6 +4305,14 @@ More: [docs/guides/write-refusals.md#tail_exposure_approval](../../docs/guides/w
 |---|---|---|---|---|---|---|
 | The skill target must remain within its selected root. | The request itself was wrong or no longer matches the brain; nothing was changed. | Correct the request using the message above, then retry. | agent | `repeat the read that failed` | 1 | no |
 
+### think_semantic_requires_hybrid
+
+<a id="think_semantic_requires_hybrid"></a>
+
+| Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
+|---|---|---|---|---|---|---|
+| A think call with match:"semantic" was refused because this brain runs search.mcp_keyword_only: the operator opted out of embedding providers, so the vector recall the semantic strategy is built on cannot run. | Honoring the call would silently fall back to the whole-question wide-OR keyword scan the semantic strategy exists to avoid (UDKB-295, mirror of search_semantic_requires_hybrid). | Omit match for the brain's default retrieval, or ask the operator to clear search.mcp_keyword_only. | agent | `repeat the read that failed` | 1 | no |
+
 ### timeline_comment_markup
 
 <a id="timeline_comment_markup"></a>

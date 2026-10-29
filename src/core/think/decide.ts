@@ -202,6 +202,9 @@ export function thinkAbstainResult(
       takesFromKeyword: gather.diagnostics.takesFromKeyword,
       takesFromVector: gather.diagnostics.takesFromVector,
       graphHits: gather.diagnostics.graphHits,
+      // UDKB-295: the opt-in retrieval meta rides EVERY ThinkResult producer —
+      // the abstain path included (family-run gap caught by review N-series).
+      ...(gather.diagnostics.retrieval ? { retrieval: gather.diagnostics.retrieval } : {}),
     },
   };
 }

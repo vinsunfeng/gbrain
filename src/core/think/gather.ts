@@ -190,8 +190,13 @@ export async function runGather(
   let retrievalMeta: ThinkGatherResult['diagnostics']['retrieval'];
   const retrievalArm = opts.retrievalMatch === 'semantic'
     ? { lexicalArm: 'anchors' as const, onMeta: (m: { lexical_arm_meta?: NonNullable<ThinkGatherResult['diagnostics']['retrieval']>['lexical_arm_meta']; degraded?: Array<{ stage: string; reason?: string }> }) => {
-        if (m.lexical_arm_meta) retrievalMeta = { strategy: 'semantic', lexical_arm_meta: m.lexical_arm_meta };
-        if (m.degraded?.length) retrievalMeta = { strategy: 'semantic', ...(retrievalMeta?.lexical_arm_meta ? { lexical_arm_meta: retrievalMeta.lexical_arm_meta } : {}), degraded: m.degraded };
+        // merge, never overwrite: a later meta carrying only one field must
+        // not drop the other (review N5 — cache hits can fire onMeta repeatedly).
+        retrievalMeta = {
+          strategy: 'semantic',
+          ...(retrievalMeta?.lexical_arm_meta ?? (m.lexical_arm_meta ?? undefined) ? { lexical_arm_meta: (retrievalMeta?.lexical_arm_meta ?? m.lexical_arm_meta)! } : {}),
+          ...(retrievalMeta?.degraded ?? (m.degraded?.length ? m.degraded : undefined) ? { degraded: (retrievalMeta?.degraded ?? m.degraded)! } : {}),
+        };
       } }
     : {};
   const pagesPromise = (window ? Promise.all([

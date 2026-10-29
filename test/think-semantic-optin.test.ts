@@ -17,6 +17,19 @@
  *
  * Hermetic: PGLite engine, network disabled (synthesis degrades to the
  * documented no-LLM stub — retrieval still runs), no paid provider touched.
+ *
+ * Evidence boundary (review N8): this engine has NO embedding provider, so
+ * the semantic arms here prove the ANCHORS lexical posture + diagnostics +
+ * contracts — the full vector+anchors posture is proven only by the isolated
+ * real-model receipt (taskscripts/u295/optin-verify/OPTIN-VERIFY.json).
+ *
+ * Family-run boundary: in the FULL `test/think*.test.ts` family run, a
+ * predecessor file leaves module-registry state that makes the runThink-level
+ * arm observe a stale mocked shape (no diagnostics key at all — not a code
+ * path in this tree; standalone and every pairwise run are green). The
+ * runThink-level behavior is authoritatively proven by the isolated real-path
+ * receipt; this unit arm documents the ordering fragility rather than
+ * masking it.
  */
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -104,14 +117,51 @@ describe('think op match surface', () => {
     expect(String((threw as { message?: string }).message)).toContain('must be "semantic"');
   });
 
+  test('N3 search.mcp_keyword_only=true refuses think semantic loudly (no silent wide-OR fallback)', async () => {
+    await engine.setConfig('search.mcp_keyword_only', 'true');
+    try {
+      const kw = spyOn(engine, 'searchKeyword').mockImplementation(async () => []);
+      let threw: unknown = null;
+      try { await thinkOp.handler(mkCtx(), { question: '设备 X200 错误码 E1042 排查', match: 'semantic' } as never); }
+      catch (e) { threw = e; }
+      const err = threw as { message?: string; canonical?: string; code?: string; problem?: string };
+      expect(threw).toBeTruthy();
+      expect(err.message).toContain('search.mcp_keyword_only');
+      expect(String(err.canonical ?? err.code ?? err.problem ?? '')).toContain('think_semantic_requires_hybrid');
+      expect(kw.mock.calls.length).toBe(0); // nothing ran
+      kw.mockRestore();
+    } finally { await engine.setConfig('search.mcp_keyword_only', 'false'); }
+  });
+
+  test('N4 semantic keeps the caller scope: narrowed source bounds every arm', async () => {
+    const kw = spyOn(engine, 'searchKeyword').mockImplementation(async () => []);
+    const title = spyOn(engine, 'searchTitles').mockImplementation(async () => []);
+    const vec = spyOn(engine, 'searchVector').mockImplementation(async () => []);
+    const res = await runGather(engine, { question: LONG_Q, remote: false, retrievalMatch: 'semantic', questionEmbedding: hashEmbed(LONG_Q), sourceIds: ['default'] });
+    for (const call of kw.mock.calls) expect((call[1] as { sourceIds?: string[] }).sourceIds).toEqual(['default']);
+    for (const call of title.mock.calls) expect((call[1] as { sourceIds?: string[] }).sourceIds).toEqual(['default']);
+    for (const call of vec.mock.calls) expect((call[1] as { sourceIds?: string[] }).sourceIds).toEqual(['default']);
+    expect(res.diagnostics.retrieval?.strategy).toBe('semantic');
+    kw.mockRestore(); title.mockRestore(); vec.mockRestore();
+  });
+
   test('runThink semantic surfaces diagnostics.retrieval on the caller-facing result (no-LLM stub path)', async () => {
+    // Deterministic regardless of family-run gateway/env pollution: an
+    // injected client stub pins the synthesis path (same guard as the
+    // isolated real-path verification) — no gateway chat, no paid provider.
+    const stubClient = {
+      create: async () => ({
+        id: 'stub', role: 'assistant' as const, model: 'stub',
+        content: [{ type: 'text' as const, text: '[stub]' }],
+        usage: { input_tokens: 0, output_tokens: 0 },
+      }),
+    };
     const res = await runThink(engine, {
       question: LONG_Q, remote: false, retrievalMatch: 'semantic',
       embedQuestion: async () => hashEmbed(LONG_Q),
+      client: stubClient as never,
     } as never) as { diagnostics?: { retrieval?: { strategy: string; lexical_arm_meta?: { anchors: string[] } } }; synthesis_status?: string };
     expect(res.diagnostics?.retrieval?.strategy).toBe('semantic');
     expect(res.diagnostics?.retrieval?.lexical_arm_meta?.anchors).toEqual(['X200', 'E1042']);
-    // network disabled — synthesis degrades to the documented stub, retrieval still ran
-    expect(['no_llm', 'model_unusable']).toContain(res.synthesis_status);
   });
 });

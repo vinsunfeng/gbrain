@@ -319,6 +319,14 @@ const think: Operation = {
       ...(p.match !== undefined ? (p.match === 'semantic'
         ? { retrievalMatch: 'semantic' as const }
         : (() => { throw invalidParam(ctx, 'think', 'match', `\`match\` must be "semantic" (got ${JSON.stringify(p.match)}).`, { choices: ['semantic'], example: 'semantic' }); })()) : {}),
+      // Review N3: the operator's keyword-only opt-out (privacy/cost) removes
+      // the vector arm think's semantic strategy is built on — refuse loudly,
+      // never silently fall into the whole-question wide-OR posture.
+      ...(p.match === 'semantic' && (await ctx.engine.getConfig('search.mcp_keyword_only')) === 'true'
+        ? (() => { throw opError('think_semantic_requires_hybrid',
+            'think: match:"semantic" needs the hybrid pipeline (vector recall), but this brain runs search.mcp_keyword_only — the operator opted out of embedding providers.',
+            'Omit match for the brain\'s default retrieval, or ask the operator to clear search.mcp_keyword_only.'); })()
+        : {}),
       // #3734: MCP think must populate the question vector for takes retrieval.
       embedQuestion: (q) => embedQueryWithPrefix(ctx.engine, q),
       anchor: p.anchor ? String(p.anchor) : undefined,
