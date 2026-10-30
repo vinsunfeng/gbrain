@@ -42,6 +42,5 @@ describe('batching guidance', () => {
     expect(SEARCH_DESCRIPTION).toContain('OR across quoted names or codes');
     expect(SEARCH_DESCRIPTION).toContain('lists every match');
     expect(SEARCH_DESCRIPTION).toContain('Name lists: entity names.');
-    expect(SEARCH_DESCRIPTION).toContain("Name lists: entity names.");
   });
 });
