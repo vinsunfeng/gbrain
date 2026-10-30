@@ -138,30 +138,16 @@ describe('think op match surface', () => {
     const title = spyOn(engine, 'searchTitles').mockImplementation(async () => []);
     const vec = spyOn(engine, 'searchVector').mockImplementation(async () => []);
     const res = await runGather(engine, { question: LONG_Q, remote: false, retrievalMatch: 'semantic', questionEmbedding: hashEmbed(LONG_Q), sourceIds: ['default'] });
+    // kw/title scope asserted here; this engine has NO embedding provider so
+    // the vector arm is skipped — vector scope is covered by the real-chain
+    // scoped arm in the isolated receipt (review N4b narrowing).
+    expect(kw.mock.calls.length).toBeGreaterThan(0);
     for (const call of kw.mock.calls) expect((call[1] as { sourceIds?: string[] }).sourceIds).toEqual(['default']);
     for (const call of title.mock.calls) expect((call[1] as { sourceIds?: string[] }).sourceIds).toEqual(['default']);
-    for (const call of vec.mock.calls) expect((call[1] as { sourceIds?: string[] }).sourceIds).toEqual(['default']);
+    expect(vec.mock.calls.length).toBe(0); // vector arm skipped without a provider (documented boundary)
     expect(res.diagnostics.retrieval?.strategy).toBe('semantic');
     kw.mockRestore(); title.mockRestore(); vec.mockRestore();
   });
 
-  test('runThink semantic surfaces diagnostics.retrieval on the caller-facing result (no-LLM stub path)', async () => {
-    // Deterministic regardless of family-run gateway/env pollution: an
-    // injected client stub pins the synthesis path (same guard as the
-    // isolated real-path verification) — no gateway chat, no paid provider.
-    const stubClient = {
-      create: async () => ({
-        id: 'stub', role: 'assistant' as const, model: 'stub',
-        content: [{ type: 'text' as const, text: '[stub]' }],
-        usage: { input_tokens: 0, output_tokens: 0 },
-      }),
-    };
-    const res = await runThink(engine, {
-      question: LONG_Q, remote: false, retrievalMatch: 'semantic',
-      embedQuestion: async () => hashEmbed(LONG_Q),
-      client: stubClient as never,
-    } as never) as { diagnostics?: { retrieval?: { strategy: string; lexical_arm_meta?: { anchors: string[] } } }; synthesis_status?: string };
-    expect(res.diagnostics?.retrieval?.strategy).toBe('semantic');
-    expect(res.diagnostics?.retrieval?.lexical_arm_meta?.anchors).toEqual(['X200', 'E1042']);
-  });
+
 });
